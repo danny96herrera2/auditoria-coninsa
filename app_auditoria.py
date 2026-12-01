@@ -83,14 +83,35 @@ def limpiar_numero(valor):
     if isinstance(valor, (int, float)): return float(valor)
     val_str = str(valor).replace('$', '').replace(' ', '').strip()
     if not val_str: return 0.0
-    val_str = val_str.replace(',', '') 
+    val_str = val_str.replace(',', '')
+    if val_str.startswith('(') and val_str.endswith(')'):
+        val_str = '-' + val_str[1:-1]
     try: return float(val_str)
     except: return 0.0
+
+def div_segura(valor, cantidad):
+    return np.where(cantidad != 0, valor / cantidad, 0.0)
+
+def colorear_por_item(df_vista, col_item_name='Items'):
+    paleta = [
+        '#E8F8F5', '#FEF9E7', '#F4ECF7', '#EBF5FB', '#FDEDEC',
+        '#EAFAF1', '#FEF5E7', '#F2F4F4', '#E8DAEF', '#D6EAF8',
+        '#D1F2EB', '#FCF3CF', '#FADBD8', '#D5F5E3', '#FDEBD0'
+    ]
+    unicos = df_vista[col_item_name].dropna().unique()
+    mapa_colores = {item: paleta[i % len(paleta)] for i, item in enumerate(unicos)}
+    
+    def estilo_celda(val):
+        color = mapa_colores.get(val, '#FFFFFF')
+        return f'background-color: {color}; color: #002856; font-weight: bold;'
+    
+    return df_vista.style.map(estilo_celda, subset=[col_item_name])
 
 def extraer_ajuste_causas(file_causas):
     file_causas.seek(0)
     try:
-        dfs = pd.read_html(file_causas)
+        content = file_causas.getvalue()
+        dfs = pd.read_html(content)
         df_c = dfs[0]
     except:
         file_causas.seek(0)
@@ -143,28 +164,9 @@ def extraer_ajuste_causas(file_causas):
         
     return 0.0, most_recent_col
 
-def extraer_total_sucursal(file_suc):
-    file_suc.seek(0)
-    try:
-        dfs = pd.read_html(file_suc)
-        df_suc = dfs[0]
-    except:
-        file_suc.seek(0)
-        df_suc = pd.read_excel(file_suc, engine='openpyxl' if file_suc.name.endswith('xlsx') else None)
-        
-    first_val = str(df_suc.iloc[0, 0]).upper()
-    totales_row = df_suc[df_suc.iloc[:, 0].astype(str).str.contains('Totales', case=False, na=False)]
-    
-    total_val = 0.0
-    if not totales_row.empty:
-        try:
-            total_val = limpiar_numero(totales_row.iloc[0, 6])
-        except:
-            pass
-    return first_val, total_val
-
 if uploaded_file is not None:
     try:
+        # CÁLCULOS CAUSAS
         ajuste_ppto = 0.0
         info_col_causas = ""
         if uploaded_causas is not None:
@@ -173,7 +175,7 @@ if uploaded_file is not None:
             except Exception as e:
                 st.sidebar.warning(f"Error leyendo Causas: {e}")
                 
-        # VARIABLES COSTEO SUCURSALES
+        # CÁLCULOS SUCURSALES (Contrato eléctrico control actualizado a 51390192)
         val_concretos_suc = 0.0
         val_concretos_ctrl = 0.0
         val_electrica_suc = 0.0
@@ -182,20 +184,38 @@ if uploaded_file is not None:
         if uploaded_sucursales:
             for f in uploaded_sucursales:
                 try:
-                    first_val, total_val = extraer_total_sucursal(f)
-                    if '51390140' in first_val: val_concretos_ctrl = total_val
-                    elif '53740007' in first_val: val_concretos_suc = total_val
-                    elif '51390192' in first_val: val_electrica_ctrl = total_val
-                    elif '53660006' in first_val: val_electrica_suc = total_val
-                except:
-                    pass
+                    f.seek(0)
+                    content = f.getvalue()
+                    texto_busqueda = content.decode('utf-8', errors='ignore').upper()
+                    
+                    try:
+                        dfs = pd.read_html(content)
+                        df_suc = dfs[0]
+                    except:
+                        f.seek(0)
+                        df_suc = pd.read_excel(f, engine='openpyxl' if f.name.endswith('xlsx') else None)
+                        texto_busqueda = " ".join(df_suc.head(20).astype(str).values.flatten()).upper()
+                    
+                    totales_row = df_suc[df_suc.iloc[:, 0].astype(str).str.contains('Totales', case=False, na=False)]
+                    
+                    if not totales_row.empty:
+                        total_val = limpiar_numero(totales_row.iloc[-1, 6])
+                        
+                        if '51390140' in texto_busqueda: val_concretos_ctrl = total_val
+                        elif '53740007' in texto_busqueda: val_concretos_suc = total_val
+                        elif '51390192' in texto_busqueda: val_electrica_ctrl = total_val
+                        elif '53660006' in texto_busqueda: val_electrica_suc = total_val
+                except Exception as e:
+                    st.sidebar.warning(f"Error leyendo archivo de sucursal {f.name}: {e}")
                     
         dif_concretos = val_concretos_ctrl + val_concretos_suc
         dif_electrica = val_electrica_ctrl + val_electrica_suc
 
+        # CÁLCULOS ARCHIVO PRINCIPAL
         uploaded_file.seek(0)
         try:
-            dfs = pd.read_html(uploaded_file)
+            content_main = uploaded_file.getvalue()
+            dfs = pd.read_html(content_main)
             df = dfs[0]
             clean_cols = []
             for col in df.columns:
@@ -226,7 +246,7 @@ if uploaded_file is not None:
         </div>
         """, unsafe_allow_html=True)
 
-        df.columns = [str(c).upper() for c in df.columns]
+        df.columns = [str(c).upper().strip() for c in df.columns]
         
         def encontrar_col(palabras):
             for c in df.columns:
@@ -234,14 +254,29 @@ if uploaded_file is not None:
             return None
 
         col_desc = encontrar_col(['DESCRIP']) or df.columns[0]
+        col_item = encontrar_col(['ITEM'])
+        col_tipo = encontrar_col(['TIPO'])
+        col_cod = encontrar_col(['CODIGO']) or encontrar_col(['CÓDIGO'])
+        col_um = encontrar_col(['UM']) or encontrar_col(['U.M'])
+        col_norma1 = encontrar_col(['NORMA1']) or encontrar_col(['NORMA 1'])
+        col_norma2 = encontrar_col(['NORMA2']) or encontrar_col(['NORMA 2'])
+
         c_pres_v = encontrar_col(['PRESUPUESTO', 'VALOR']) or encontrar_col(['PRESUP', 'VALOR'])
+        c_proy_c = encontrar_col(['PROYECTADO', 'CANT']) or encontrar_col(['PROY', 'CANT'])
         c_proy_v = encontrar_col(['PROYECTADO', 'VALOR']) or encontrar_col(['PROY', 'VALOR'])
+        c_cont_c = encontrar_col(['CONTRATADO', 'CANT']) or encontrar_col(['CONTRATO', 'CANT'])
+        c_cont_v = encontrar_col(['CONTRATADO', 'VALOR']) or encontrar_col(['CONTRATO', 'VALOR'])
+        c_comp_c = encontrar_col(['COMPRADO', 'CANT']) or encontrar_col(['COMPRA', 'CANT'])
+        c_comp_v = encontrar_col(['COMPRADO', 'VALOR']) or encontrar_col(['COMPRA', 'VALOR'])
         c_aseg_v = encontrar_col(['ASEGURADO', 'VALOR']) or encontrar_col(['ASEG', 'VALOR'])
+        c_cons_c = encontrar_col(['CONSUMIDO', 'CANT']) or encontrar_col(['CONS', 'CANT'])
         c_cons_v = encontrar_col(['CONSUMIDO', 'VALOR']) or encontrar_col(['CONS', 'VALOR'])
 
-        cols_num = [c for c in [c_pres_v, c_proy_v, c_aseg_v, c_cons_v] if c is not None]
-        for c in cols_num:
+        cols_num_todas = [c for c in [c_pres_v, c_proy_c, c_proy_v, c_cont_c, c_cont_v, c_comp_c, c_comp_v, c_aseg_v, c_cons_c, c_cons_v] if c is not None]
+        for c in cols_num_todas:
             df[c] = df[c].apply(limpiar_numero)
+
+        cols_num = [c for c in [c_pres_v, c_proy_v, c_aseg_v, c_cons_v] if c is not None]
 
         df[col_desc] = df[col_desc].fillna("")
         fila_total = df[df[col_desc].astype(str).str.upper().str.contains("TOTAL", na=False)]
@@ -290,7 +325,7 @@ if uploaded_file is not None:
         chart_historico_container = st.container()
 
         # ==========================================
-        # PREPARACIÓN DE DATOS (CAPÍTULOS E ÍTEMS)
+        # PREPARACIÓN DE DATOS BASE PARA TODAS LAS HOJAS
         # ==========================================
         patron_capitulos = r'^\s*\d{1,2}\s*[-]'
         es_capitulo = df[col_desc].astype(str).str.contains(patron_capitulos, regex=True, na=False)
@@ -309,6 +344,16 @@ if uploaded_file is not None:
         for c in cols_num:
             if not df_capitulos.empty: df_capitulos[c] = df_capitulos[c] / 1000.0
             if not df_items.empty: df_items[c] = df_items[c] / 1000.0
+
+        # Base en pesos completos para las 4 nuevas hojas de auditoría detallada
+        df_aud = df.copy()
+        if col_item:
+            df_aud['_ITEM_BASE'] = df_aud[col_item].astype(str).replace('nan', '').str.strip()
+        else:
+            # Si no existe columna Item explícita, detecta ítems tipo "1.010101-..." y los propaga hacia sus insumos
+            es_fila_item = df_aud[col_desc].astype(str).str.match(r'^\s*\d+\.\d+')
+            df_aud['_ITEM_BASE'] = np.where(es_fila_item, df_aud[col_desc].astype(str).str.strip(), np.nan)
+            df_aud['_ITEM_BASE'] = df_aud['_ITEM_BASE'].ffill().fillna("")
 
         def generar_tablas(df_datos, key_prefix):
             if c_pres_v and c_proy_v:
@@ -337,9 +382,19 @@ if uploaded_file is not None:
 
 
         # ==========================================
-        # INTERFAZ DE PESTAÑAS
+        # INTERFAZ DE PESTAÑAS (8 HOJAS)
         # ==========================================
-        tab_capitulos, tab_items, tab_prog, tab_hist = st.tabs(["📑 Hoja 1: Resumen Capítulos", "🗂️ Hoja 2: Detalle Ítems", "🗓️ Hoja 3: Programación", "📈 Hoja 4: Histórico"])
+        (tab_capitulos, tab_items, tab_prog, tab_hist,
+         tab_cons_proy, tab_aseg_proy, tab_vru_menor, tab_vru_mayor) = st.tabs([
+            "📑 Hoja 1: Capítulos",
+            "🗂️ Hoja 2: Ítems",
+            "🗓️ Hoja 3: Programación",
+            "📈 Hoja 4: Histórico",
+            "🔴 CONSUMO>PROYEC ITEMS",
+            "🟠 ASEGURADO>PROYEC ITEMS",
+            "🔽 VR.U CONTRATADO <",
+            "🔼 VR.U CONTRATADO >"
+        ])
 
         with tab_prog:
             st.markdown('<div class="subtitulo">🗓️ % Programa Vs % Consumido</div>', unsafe_allow_html=True)
@@ -530,6 +585,199 @@ if uploaded_file is not None:
                 generar_tablas(df_items, "items")
 
         # ==========================================
+        # HOJA 5: CONSUMO > PROYEC ITEMS
+        # ==========================================
+        with tab_cons_proy:
+            st.markdown('<div class="subtitulo">🔴 CONSUMO > PROYEC ITEMS</div>', unsafe_allow_html=True)
+            if not col_norma1:
+                st.warning("No se encontró la columna 'Norma1' en el archivo principal.")
+            else:
+                df_c5 = df_aud.copy()
+                mask_n1 = df_c5[col_norma1].astype(str).str.strip().str.upper() == 'X'
+                mask_cant = ~df_c5[c_proy_c].isin([0, 1]) if c_proy_c else True
+                df_c5 = df_c5[mask_n1 & mask_cant].copy()
+
+                if df_c5.empty:
+                    st.info("No se encontraron registros que cumplan con Norma1 = 'x' y Proyectado Cantidad diferente de 0 o 1.")
+                else:
+                    proy_c = df_c5[c_proy_c] if c_proy_c else 0.0
+                    proy_v = df_c5[c_proy_v] if c_proy_v else 0.0
+                    cont_c = df_c5[c_cont_c] if c_cont_c else 0.0
+                    cont_v = df_c5[c_cont_v] if c_cont_v else 0.0
+                    comp_c = df_c5[c_comp_c] if c_comp_c else 0.0
+                    comp_v = df_c5[c_comp_v] if c_comp_v else 0.0
+                    cons_c = df_c5[c_cons_c] if c_cons_c else 0.0
+                    cons_v = df_c5[c_cons_v] if c_cons_v else 0.0
+
+                    df_res5 = pd.DataFrame({
+                        'Items': df_c5['_ITEM_BASE'],
+                        'Descripción insumo': df_c5[col_desc],
+                        'Tipo': df_c5[col_tipo] if col_tipo else "",
+                        'Código insumo': df_c5[col_cod] if col_cod else "",
+                        'UM': df_c5[col_um] if col_um else "",
+                        'Proyectado Cant.': proy_c,
+                        'Proyectado Valor': proy_v,
+                        'Vr. Unitario Proy.': div_segura(proy_v, proy_c),
+                        'Contrato Cant.': cont_c,
+                        'Contrato Valor': cont_v,
+                        'Vr. Unitario Cont.': div_segura(cont_v, cont_c),
+                        'Comprado Cant.': comp_c,
+                        'Comprado Valor': comp_v,
+                        'Vr. Unitario Comp.': div_segura(comp_v, comp_c),
+                        'Consumido Cant.': cons_c,
+                        'Consumido Valor': cons_v,
+                        'Vr. Unitario Cons.': div_segura(cons_v, cons_c),
+                        'Vr.Proyectado - Consumido': proy_v - cons_v,
+                        'Valor ajuste por precio unitario': cons_v - proy_v,
+                        'Observaciones': ""
+                    })
+
+                    fmt5 = {
+                        'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
+                        'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
+                        'Comprado Cant.': '{:,.2f}', 'Comprado Valor': '$ {:,.0f}', 'Vr. Unitario Comp.': '$ {:,.0f}',
+                        'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+                        'Vr.Proyectado - Consumido': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
+                    }
+                    st.dataframe(colorear_por_item(df_res5).format(fmt5), use_container_width=True, hide_index=True, height=550)
+
+        # ==========================================
+        # HOJA 6: ASEGURADO > PROYEC ITEMS
+        # ==========================================
+        with tab_aseg_proy:
+            st.markdown('<div class="subtitulo">🟠 ASEGURADO > PROYEC ITEMS</div>', unsafe_allow_html=True)
+            if not col_norma2:
+                st.warning("No se encontró la columna 'Norma2' en el archivo principal.")
+            else:
+                df_c6 = df_aud.copy()
+                mask_n2 = df_c6[col_norma2].astype(str).str.strip().str.upper() == 'X'
+                mask_cont_gt = (df_c6[c_cont_v] > df_c6[c_proy_v]) if (c_cont_v and c_proy_v) else True
+                df_c6 = df_c6[mask_n2 & mask_cont_gt].copy()
+
+                if df_c6.empty:
+                    st.info("No se encontraron registros que cumplan con Norma2 = 'x' y Contratado Valor > Proyectado Valor.")
+                else:
+                    proy_c = df_c6[c_proy_c] if c_proy_c else 0.0
+                    proy_v = df_c6[c_proy_v] if c_proy_v else 0.0
+                    cont_c = df_c6[c_cont_c] if c_cont_c else 0.0
+                    cont_v = df_c6[c_cont_v] if c_cont_v else 0.0
+                    cons_c = df_c6[c_cons_c] if c_cons_c else 0.0
+                    cons_v = df_c6[c_cons_v] if c_cons_v else 0.0
+
+                    df_res6 = pd.DataFrame({
+                        'Items': df_c6['_ITEM_BASE'],
+                        'Descripción insumo': df_c6[col_desc],
+                        'Tipo': df_c6[col_tipo] if col_tipo else "",
+                        'Código insumo': df_c6[col_cod] if col_cod else "",
+                        'UM': df_c6[col_um] if col_um else "",
+                        'Proyectado Cant.': proy_c,
+                        'Proyectado Valor': proy_v,
+                        'Vr. Unitario Proy.': div_segura(proy_v, proy_c),
+                        'Contrato Cant.': cont_c,
+                        'Contrato Valor': cont_v,
+                        'Vr. Unitario Cont.': div_segura(cont_v, cont_c),
+                        'Consumido Cant.': cons_c,
+                        'Consumido Valor': cons_v,
+                        'Vr. Unitario Cons.': div_segura(cons_v, cons_c),
+                        'Vr.Proyectado - Contratado': proy_v - cont_v,
+                        'Valor ajuste por precio unitario': cont_v - proy_v,
+                        'Observaciones': ""
+                    })
+
+                    fmt6 = {
+                        'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
+                        'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
+                        'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+                        'Vr.Proyectado - Contratado': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
+                    }
+                    st.dataframe(colorear_por_item(df_res6).format(fmt6), use_container_width=True, hide_index=True, height=550)
+
+        # ==========================================
+        # BASE COMÚN PARA HOJA 7 Y HOJA 8 (VR.U CONTRATADO < y >)
+        # ==========================================
+        def construir_tabla_vru(es_mayor=False):
+            df_vru = df_aud.copy()
+            # Quitar UM: glo, mes, u-dia, u-mes
+            if col_um:
+                um_excluir = ['GLO', 'MES', 'U-DIA', 'U-MES']
+                df_vru = df_vru[~df_vru[col_um].astype(str).str.strip().str.upper().isin(um_excluir)]
+            
+            # Quitar items que empiecen con 17., 18., 19., 30., 39.
+            prefijos_excluir = ('17.', '18.', '19.', '30.', '39.')
+            df_vru = df_vru[~df_vru['_ITEM_BASE'].astype(str).str.strip().str.startswith(prefijos_excluir)]
+
+            # Filtrar solo insumos válidos (que tengan proyección y contratación)
+            proy_c = df_vru[c_proy_c] if c_proy_c else pd.Series(0.0, index=df_vru.index)
+            proy_v = df_vru[c_proy_v] if c_proy_v else pd.Series(0.0, index=df_vru.index)
+            cont_c = df_vru[c_cont_c] if c_cont_c else pd.Series(0.0, index=df_vru.index)
+            cont_v = df_vru[c_cont_v] if c_cont_v else pd.Series(0.0, index=df_vru.index)
+            cons_c = df_vru[c_cons_c] if c_cons_c else pd.Series(0.0, index=df_vru.index)
+            cons_v = df_vru[c_cons_v] if c_cons_v else pd.Series(0.0, index=df_vru.index)
+
+            vru_proy = div_segura(proy_v, proy_c)
+            vru_cont = div_segura(cont_v, cont_c)
+            vru_cons = div_segura(cons_v, cons_c)
+
+            cant_proy_x_vru_cont = proy_c * vru_cont
+            val_ajuste_pu = cant_proy_x_vru_cont - proy_v
+
+            df_res = pd.DataFrame({
+                'Items': df_vru['_ITEM_BASE'],
+                'Descripción insumo': df_vru[col_desc],
+                'Tipo': df_vru[col_tipo] if col_tipo else "",
+                'Código insumo': df_vru[col_cod] if col_cod else "",
+                'UM': df_vru[col_um] if col_um else "",
+                'Proyectado Cant.': proy_c,
+                'Proyectado Valor': proy_v,
+                'Vr. Unitario Proy.': vru_proy,
+                'Contrato Cant.': cont_c,
+                'Contrato Valor': cont_v,
+                'Vr. Unitario Cont.': vru_cont,
+                'Consumido Cant.': cons_c,
+                'Consumido Valor': cons_v,
+                'Vr. Unitario Cons.': vru_cons,
+                'Diferencia VR.PROY - VR.CONTRATADO': vru_proy - vru_cont,
+                'Diferencia VR.PROY - VR.CONSUMIDO': vru_proy - vru_cons,
+                'Cant proyección x Vr.unitario contratado': cant_proy_x_vru_cont,
+                'Valor ajuste por precio unitario': val_ajuste_pu,
+                'Observaciones': ""
+            })
+
+            # Filtrar filas con contrato activo para evitar ruido de filas vacías
+            df_res = df_res[(df_res['Proyectado Valor'] != 0) & (df_res['Contrato Valor'] != 0)]
+
+            if es_mayor:
+                df_res = df_res[df_res['Valor ajuste por precio unitario'] >= 1000000]
+            else:
+                df_res = df_res[df_res['Valor ajuste por precio unitario'] <= 1000000]
+
+            return df_res
+
+        fmt_vru = {
+            'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
+            'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
+            'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+            'Diferencia VR.PROY - VR.CONTRATADO': '$ {:,.0f}', 'Diferencia VR.PROY - VR.CONSUMIDO': '$ {:,.0f}',
+            'Cant proyección x Vr.unitario contratado': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
+        }
+
+        with tab_vru_menor:
+            st.markdown('<div class="subtitulo">🔽 VR.U CONTRATADO < (Ajuste <= $1.000.000)</div>', unsafe_allow_html=True)
+            df_res7 = construir_tabla_vru(es_mayor=False)
+            if df_res7.empty:
+                st.info("No se encontraron registros que cumplan los filtros para VR.U CONTRATADO <.")
+            else:
+                st.dataframe(colorear_por_item(df_res7).format(fmt_vru), use_container_width=True, hide_index=True, height=550)
+
+        with tab_vru_mayor:
+            st.markdown('<div class="subtitulo">🔼 VR.U CONTRATADO > (Ajuste >= $1.000.000)</div>', unsafe_allow_html=True)
+            df_res8 = construir_tabla_vru(es_mayor=True)
+            if df_res8.empty:
+                st.info("No se encontraron registros que cumplan los filtros para VR.U CONTRATADO >.")
+            else:
+                st.dataframe(colorear_por_item(df_res8).format(fmt_vru), use_container_width=True, hide_index=True, height=550)
+
+        # ==========================================
         # LLENADO DEL BANNER (Con datos actualizados en tiempo real)
         # ==========================================
         with banner_container:
@@ -610,7 +858,7 @@ if uploaded_file is not None:
             st.markdown(html_banner, unsafe_allow_html=True)
 
         # ==========================================
-        # LLENADO DE GRÁFICAS HISTÓRICAS
+        # LLENADO DE GRÁFICAS HISTÓRICAS Y SECCIÓN TRIPLE
         # ==========================================
         with chart_historico_container:
             st.markdown('<div class="salto-impresion"></div>', unsafe_allow_html=True)
