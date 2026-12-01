@@ -1,6 +1,10 @@
 import io
 import re
+import html
+import json
+import base64
 from datetime import datetime, date
+from PIL import Image
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -19,54 +23,66 @@ st.markdown("""
 .stApp { background-color: #f4f6f9; }
 .header-corporativo {
     background-color: #002856;
-    padding: 25px;
+    padding: 24px;
     border-radius: 10px;
     border-bottom: 6px solid #8CC63F;
-    margin-bottom: 25px;
+    margin-bottom: 22px;
     text-align: center;
     box-shadow: 0px 4px 15px rgba(0, 0, 0, 0.1);
 }
 .header-corporativo h1 {
     color: #FFFFFF !important;
-    font-size: 2.5rem;
+    font-size: 2.4rem;
     font-weight: 800;
     margin: 0;
     text-transform: uppercase;
 }
 .header-corporativo p {
     color: #8CC63F !important;
-    font-size: 1.4rem;
+    font-size: 1.35rem;
     margin-top: 8px;
     font-weight: 600;
 }
 .subtitulo {
     color: #002856;
-    font-size: 1.5rem;
+    font-size: 1.45rem;
     font-weight: bold;
-    margin-bottom: 15px;
-    margin-top: 30px;
+    margin-bottom: 14px;
+    margin-top: 28px;
     border-bottom: 2px solid #8CC63F;
     padding-bottom: 5px;
 }
 .titulo-tabla {
     color: #002856;
-    font-size: 1.2rem;
-    font-weight: bold;
-    margin-top: 20px;
-    margin-bottom: 10px;
+    font-size: 1.15rem;
+    font-weight: 800;
+    margin-top: 16px;
+    margin-bottom: 8px;
 }
-/* REGLAS MÁGICAS PARA IMPRESIÓN (PDF) */
+@page {
+    size: landscape;
+    margin: 8mm 10mm;
+}
 @media print {
-    section[data-testid="stSidebar"] { display: none !important; }
-    header[data-testid="stHeader"] { display: none !important; }
-    button { display: none !important; }
+    * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    section[data-testid="stSidebar"],
+    header[data-testid="stHeader"],
+    div[data-testid="stToolbar"],
+    div[data-testid="stFileUploader"],
+    div[data-testid="stAlert"],
+    div[data-testid="stCaptionContainer"],
+    .stDownloadButton,
+    button {
+        display: none !important;
+    }
     .stApp { background-color: white !important; }
-    .header-corporativo { box-shadow: none !important; border: 2px solid #002856 !important; padding: 15px !important; }
-    .block-container { max-width: 100% !important; padding: 1rem !important; }
-    .stDataFrame, .stDataFrame > div { height: auto !important; max-height: none !important; overflow: visible !important; }
-    .stTabs [data-baseweb="tab-panel"] { display: block !important; visibility: visible !important; height: auto !important; }
-    .stTabs [role="tablist"] { display: none !important; } 
-    .salto-impresion { page-break-before: always; }
+    .block-container { max-width: 100% !important; padding: 0 !important; margin: 0 !important; }
+    .header-corporativo { padding: 14px !important; margin-bottom: 12px !important; box-shadow: none !important; page-break-inside: avoid; }
+    .no-break-print { page-break-inside: avoid !important; break-inside: avoid !important; }
+    .salto-impresion { page-break-before: always !important; }
 }
 </style>
 """, unsafe_allow_html=True)
@@ -79,8 +95,41 @@ uploaded_causas = st.sidebar.file_uploader("2. Archivo CAUSAS (Opcional)", type=
 st.sidebar.markdown("---")
 uploaded_sucursales = st.sidebar.file_uploader("3. Costeo Sucursales (Múltiple)", type=['xls', 'xlsx'], accept_multiple_files=True, help="Sube los informes de relación de pagos (Ej: 5139, 5374, 5366) para cruzar saldos automáticamente.")
 
+
+# ==========================================
+# FUNCIONES AUXILIARES DE LECTURA Y LIMPIEZA
+# ==========================================
+def limpiar_numero(valor):
+    if pd.isna(valor): return 0.0
+    if isinstance(valor, (int, float)): return float(valor)
+    val_str = str(valor).replace('$', '').replace(' ', '').replace('\xa0', '').strip()
+    if not val_str: return 0.0
+    val_str = val_str.replace(',', '')
+    if val_str.startswith('(') and val_str.endswith(')'):
+        val_str = '-' + val_str[1:-1]
+    try: return float(val_str)
+    except: return 0.0
+
+def limpiar_texto_celda(serie):
+    return (
+        serie.fillna("")
+        .astype(str)
+        .str.replace('\xa0', ' ', regex=False)
+        .str.strip()
+        .replace({'nan': '', 'NaN': '', 'None': '', 'NONE': '', 'null': ''})
+    )
+
+def tiene_x(serie):
+    """Detecta el carácter Unicode '☓' (\u2613) de ADPRO además de 'X', 'x', '×', '✗', '✘'."""
+    s = limpiar_texto_celda(serie).str.upper()
+    marcas_x = ('☓', 'X', '×', '✗', '✘', '✕', '✖')
+    return s.apply(lambda v: any(m in v for m in marcas_x))
+
+def div_segura(valor, cantidad):
+    return np.where(cantidad != 0, valor / cantidad, 0.0)
+
 def combinar_filas_encabezado(df_raw):
-    """Detecta las filas 5 y 6 (grupos y subcolumnas) y construye encabezados limpios."""
+    """Detecta las filas 5 y 6 (grupos y subcolumnas) de ADPRO y construye encabezados limpios."""
     proyecto_detectado = None
     for i in range(min(8, len(df_raw))):
         for val in df_raw.iloc[i].dropna().astype(str):
@@ -97,9 +146,6 @@ def combinar_filas_encabezado(df_raw):
         if "DESCRIP" in row_str and ("VALOR" in row_str or "CANT" in row_str or "TIPO" in row_str or "CONSU" in row_str):
             fila_hdr = i
             break
-
-    if fila_hdr is None and len(df_raw) > 5:
-        fila_hdr = 5
 
     if fila_hdr is not None and fila_hdr > 0:
         row_sup = df_raw.iloc[fila_hdr - 1].replace(r'^\s*$', np.nan, regex=True).ffill().fillna("").astype(str).str.replace('\xa0', ' ', regex=False).str.strip()
@@ -131,7 +177,6 @@ def leer_archivo_excel_o_html(file_obj):
     file_obj.seek(0)
     content = file_obj.getvalue()
     
-    # 1. Intentar como HTML (formato estándar exportado por ADPRO)
     for enc in ['utf-8', 'latin-1']:
         try:
             texto = content.decode(enc, errors='ignore')
@@ -149,7 +194,6 @@ def leer_archivo_excel_o_html(file_obj):
                                     break
                             if proyecto_detectado:
                                 break
-                        # Tomar únicamente los últimos 2 niveles (equivalentes a fila 5 y 6 de Excel)
                         clean_cols = []
                         seen = {}
                         for col in df_html.columns:
@@ -178,7 +222,6 @@ def leer_archivo_excel_o_html(file_obj):
         except Exception:
             pass
             
-    # 2. Intentar como Excel real (.xlsx o .xls)
     if file_obj.name.lower().endswith('.xlsx'):
         df_ex = pd.read_excel(io.BytesIO(content), engine='openpyxl', header=None)
     else:
@@ -190,34 +233,70 @@ def leer_archivo_excel_o_html(file_obj):
     df_clean, proy = combinar_filas_encabezado(df_ex)
     return df_clean, False, proy
 
-def limpiar_numero(valor):
-    if pd.isna(valor): return 0.0
-    if isinstance(valor, (int, float)): return float(valor)
-    val_str = str(valor).replace('$', '').replace(' ', '').replace('\xa0', '').strip()
-    if not val_str: return 0.0
-    val_str = val_str.replace(',', '')
-    if val_str.startswith('(') and val_str.endswith(')'):
-        val_str = '-' + val_str[1:-1]
-    try: return float(val_str)
-    except: return 0.0
+def leer_historico_subido(file_hist, tot_pres_default):
+    """Lee archivos históricos tanto en formato tabla directa como en formato matriz de Desviación por Capítulos."""
+    file_hist.seek(0)
+    name = file_hist.name.lower()
+    content = file_hist.getvalue()
+    if name.endswith('.csv'):
+        df_up = pd.read_csv(io.BytesIO(content))
+    else:
+        try:
+            df_up = pd.read_excel(io.BytesIO(content))
+        except Exception:
+            df_up = pd.read_html(io.StringIO(content.decode('utf-8', errors='ignore')))[0]
 
-def limpiar_texto_celda(serie):
-    return (
-        serie.fillna("")
-        .astype(str)
-        .str.replace('\xa0', ' ', regex=False)
-        .str.strip()
-        .replace({'nan': '', 'NaN': '', 'None': '', 'NONE': '', 'null': ''})
-    )
+    # Buscar si los encabezados están desplazados unas filas hacia abajo
+    cols_upper = [str(c).strip().upper() for c in df_up.columns]
+    if not any(('AUDITOR' in c or 'CAPITULO' in c or 'CAPÍTULO' in c or 'VALOR PPTO' in c) for c in cols_upper):
+        for i in range(min(10, len(df_up))):
+            row_vals = [str(v).strip().upper() for v in df_up.iloc[i].fillna("")]
+            if any(('AUDITOR' in v or 'CAPITULO' in v or 'CAPÍTULO' in v or 'VALOR PPTO' in v) for v in row_vals):
+                df_up.columns = df_up.iloc[i].astype(str).str.strip()
+                df_up = df_up.iloc[i + 1:].reset_index(drop=True)
+                break
 
-def tiene_x(serie):
-    """Detecta la marca de incumplimiento en ADPRO ('☓' \u2613) además de 'X', 'x', '×', '✗', '✘'."""
-    s = limpiar_texto_celda(serie).str.upper()
-    marcas_x = ('☓', 'X', '×', '✗', '✘', '✕', '✖')
-    return s.apply(lambda v: any(m in v for m in marcas_x))
+    cols_map = {str(c).strip().upper(): c for c in df_up.columns}
+    col_aud = next((orig for k, orig in cols_map.items() if 'AUDITOR' in k), None)
+    col_ppto = next((orig for k, orig in cols_map.items() if 'PPTO' in k or 'PRESUP' in k), None)
+    col_proy = next((orig for k, orig in cols_map.items() if 'PROYEC' in k), None)
 
-def div_segura(valor, cantidad):
-    return np.where(cantidad != 0, valor / cantidad, 0.0)
+    if col_aud and col_ppto and col_proy:
+        out = pd.DataFrame({
+            "Auditoría": limpiar_texto_celda(df_up[col_aud]),
+            "Valor PPTO +Adicionales": df_up[col_ppto].apply(limpiar_numero),
+            "Valor proyección": df_up[col_proy].apply(limpiar_numero),
+        })
+        out = out[(out["Auditoría"] != "") & (~out["Auditoría"].str.upper().isin(["TOTAL", "TOTALES"]))]
+        if not out.empty:
+            return out.reset_index(drop=True)
+
+    # Caso 2: Matriz estilo 'Desviación.xlsx' (columnas Valor Ppto, Aud ... y fila inferior 'Total')
+    col_cap = next((orig for k, orig in cols_map.items() if 'CAPITULO' in k or 'CAPÍTULO' in k or 'DESCRIP' in k), None)
+    if col_cap is None and len(df_up.columns) > 1:
+        col_cap = df_up.columns[1]
+    if col_cap is not None:
+        fila_tot = df_up[df_up[col_cap].astype(str).str.strip().str.upper().isin(['TOTAL', 'TOTALES'])]
+        if not fila_tot.empty:
+            row_t = fila_tot.iloc[-1]
+            aud_cols = [
+                c for c in df_up.columns
+                if any(k in str(c).upper() for k in ['VALOR PPTO', 'PPTO', 'AUD '])
+                and 'MESES' not in str(c).upper() and '%' not in str(c)
+            ]
+            if aud_cols:
+                val_base = limpiar_numero(row_t[aud_cols[0]]) or float(tot_pres_default)
+                registros = []
+                for idx_c, c_name in enumerate(aud_cols):
+                    v_proy = limpiar_numero(row_t[c_name])
+                    v_ppto = val_base if idx_c == 0 else float(tot_pres_default)
+                    registros.append({
+                        "Auditoría": str(c_name).strip(),
+                        "Valor PPTO +Adicionales": v_ppto,
+                        "Valor proyección": v_proy
+                    })
+                return pd.DataFrame(registros)
+    return None
 
 def colorear_por_item(df_vista, col_item_name='Ítem'):
     paleta = [
@@ -266,12 +345,200 @@ def extraer_ajuste_causas(file_causas):
                 val_clean = str(val).replace(',', '').replace('$', '').replace('*', '').strip()
                 if val_clean:
                     total_ajuste += float(val_clean)
-            except:
+            except Exception:
                 pass
         return total_ajuste, most_recent_col
         
     return 0.0, most_recent_col
 
+
+# ==========================================
+# GENERADORES SVG VECTORIALES CORPORATIVOS (PANTALLA + IMPRESIÓN PDF)
+# ==========================================
+def generar_svg_movimiento(df_hist):
+    if df_hist is None or df_hist.empty:
+        return ""
+    w, h = 580, 240
+    pad_l, pad_r, pad_t, pad_b = 64, 64, 34, 54
+    n = len(df_hist)
+    ppto = (pd.to_numeric(df_hist['Valor PPTO +Adicionales'], errors='coerce').fillna(0.0) / 1000.0).tolist()
+    proy = (pd.to_numeric(df_hist['Valor proyección'], errors='coerce').fillna(0.0) / 1000.0).tolist()
+    labels = [html.escape(str(x)) for x in df_hist['Auditoría'].tolist()]
+
+    all_v = ppto + proy
+    vmin, vmax = min(all_v), max(all_v)
+    span = max(vmax - vmin, abs(vmax) * 0.05, 1.0)
+    y0, y1 = vmin - span * 0.38, vmax + span * 0.38
+
+    def gx(i):
+        return w / 2.0 if n == 1 else pad_l + i * (w - pad_l - pad_r) / (n - 1)
+
+    def gy(v):
+        return pad_t + (1.0 - (v - y0) / (y1 - y0)) * (h - pad_t - pad_b)
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" style="max-height:250px; font-family:sans-serif; background:#ffffff; border:1px solid #E5E8E8; border-radius:6px; display:block;">']
+    parts.append(f'<line x1="{pad_l - 30:.1f}" y1="14" x2="{pad_l - 30:.1f}" y2="{h - pad_b:.1f}" stroke="#E0E4E8" stroke-width="1"/>')
+    for i in range(n - 1):
+        xm = (gx(i) + gx(i + 1)) / 2.0
+        parts.append(f'<line x1="{xm:.1f}" y1="14" x2="{xm:.1f}" y2="{h - pad_b:.1f}" stroke="#EAECEE" stroke-width="1"/>')
+    parts.append(f'<line x1="{w - pad_r + 30:.1f}" y1="14" x2="{w - pad_r + 30:.1f}" y2="{h - pad_b:.1f}" stroke="#E0E4E8" stroke-width="1"/>')
+    parts.append(f'<line x1="{pad_l - 30:.1f}" y1="{h - pad_b:.1f}" x2="{w - pad_r + 30:.1f}" y2="{h - pad_b:.1f}" stroke="#D5D8DC" stroke-width="1.2"/>')
+
+    if n > 1:
+        pts_p = " ".join(f"{gx(i):.1f},{gy(ppto[i]):.1f}" for i in range(n))
+        pts_r = " ".join(f"{gx(i):.1f},{gy(proy[i]):.1f}" for i in range(n))
+        parts.append(f'<polyline fill="none" stroke="#3B78A8" stroke-width="3" points="{pts_p}"/>')
+        parts.append(f'<polyline fill="none" stroke="#8CC63F" stroke-width="3" points="{pts_r}"/>')
+
+    fs = "10" if n >= 6 else "11"
+    for i in range(n):
+        x = gx(i)
+        yp, yr = gy(ppto[i]), gy(proy[i])
+        parts.append(f'<circle cx="{x:.1f}" cy="{yp:.1f}" r="5" fill="#3B78A8"/>')
+        parts.append(f'<circle cx="{x:.1f}" cy="{yr:.1f}" r="5" fill="#8CC63F"/>')
+
+        p_arriba = ppto[i] >= proy[i]
+        if abs(yp - yr) < 20:
+            if p_arriba:
+                y_lbl_p = min(yp, yr) - 11
+                y_lbl_r = max(yp, yr) + 18
+            else:
+                y_lbl_r = min(yp, yr) - 11
+                y_lbl_p = max(yp, yr) + 18
+        else:
+            y_lbl_p = (yp - 11) if p_arriba else (yp + 18)
+            y_lbl_r = (yr + 18) if p_arriba else (yr - 11)
+
+        parts.append(f'<text x="{x:.1f}" y="{y_lbl_p:.1f}" text-anchor="middle" font-size="{fs}" font-weight="bold" fill="#3B78A8">$ {ppto[i]:,.0f}</text>')
+        parts.append(f'<text x="{x:.1f}" y="{y_lbl_r:.1f}" text-anchor="middle" font-size="{fs}" font-weight="bold" fill="#7CB342">$ {proy[i]:,.0f}</text>')
+        parts.append(f'<text x="{x:.1f}" y="{h - pad_b + 18:.1f}" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#002856">{labels[i]}</text>')
+
+    parts.append(f'<line x1="{w/2 - 160:.1f}" y1="{h - 12:.1f}" x2="{w/2 - 134:.1f}" y2="{h - 12:.1f}" stroke="#3B78A8" stroke-width="3"/>')
+    parts.append(f'<circle cx="{w/2 - 147:.1f}" cy="{h - 12:.1f}" r="4" fill="#3B78A8"/>')
+    parts.append(f'<text x="{w/2 - 128:.1f}" y="{h - 8.5:.1f}" font-size="10.5" fill="#555">Valor PPTO +Adicionales</text>')
+
+    parts.append(f'<line x1="{w/2 + 30:.1f}" y1="{h - 12:.1f}" x2="{w/2 + 56:.1f}" y2="{h - 12:.1f}" stroke="#8CC63F" stroke-width="3"/>')
+    parts.append(f'<circle cx="{w/2 + 43:.1f}" cy="{h - 12:.1f}" r="4" fill="#8CC63F"/>')
+    parts.append(f'<text x="{w/2 + 62:.1f}" y="{h - 8.5:.1f}" font-size="10.5" fill="#555">Valor proyección</text>')
+    parts.append('</svg>')
+    return "".join(parts)
+
+def generar_svg_desviacion(df_hist):
+    if df_hist is None or len(df_hist) <= 1:
+        return ""
+    w, h = 580, 240
+    pad_l, pad_r, pad_t, pad_b = 68, 68, 40, 40
+    proy = pd.to_numeric(df_hist['Valor proyección'], errors='coerce').fillna(0.0) / 1000.0
+    dif = proy.diff().fillna(0.0).iloc[1:].tolist()
+    prev = proy.shift(1).replace(0, np.nan).iloc[1:]
+    pct = ((pd.Series(dif, index=prev.index) / prev).fillna(0.0) * 100.0).tolist()
+    labels = [html.escape(str(x)) for x in df_hist['Auditoría'].iloc[1:].tolist()]
+    n = len(dif)
+
+    dmin = min(0.0, min(dif))
+    dmax = max(0.0, max(dif))
+    span = max(dmax - dmin, abs(dmax) * 0.15, abs(dmin) * 0.15, 1.0)
+    y0 = dmin - span * 0.32
+    y1 = dmax + span * 0.20
+
+    def gx(i):
+        return w / 2.0 if n == 1 else pad_l + i * (w - pad_l - pad_r) / (n - 1)
+
+    def gy(v):
+        return pad_t + (1.0 - (v - y0) / (y1 - y0)) * (h - pad_t - pad_b)
+
+    y_zero = gy(0.0)
+    bar_w = min(40.0, max(22.0, (w - pad_l - pad_r) / max(n * 2.4, 2)))
+
+    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" style="max-height:250px; font-family:sans-serif; background:#ffffff; border:1px solid #E5E8E8; border-radius:6px; display:block;">']
+    parts.append(f'<line x1="{pad_l - 34:.1f}" y1="28" x2="{pad_l - 34:.1f}" y2="{h - pad_b:.1f}" stroke="#E0E4E8" stroke-width="1"/>')
+    for i in range(n - 1):
+        xm = (gx(i) + gx(i + 1)) / 2.0
+        parts.append(f'<line x1="{xm:.1f}" y1="28" x2="{xm:.1f}" y2="{h - pad_b:.1f}" stroke="#EAECEE" stroke-width="1"/>')
+    parts.append(f'<line x1="{w - pad_r + 34:.1f}" y1="28" x2="{w - pad_r + 34:.1f}" y2="{h - pad_b:.1f}" stroke="#E0E4E8" stroke-width="1"/>')
+    parts.append(f'<line x1="{pad_l - 34:.1f}" y1="{y_zero:.1f}" x2="{w - pad_r + 34:.1f}" y2="{y_zero:.1f}" stroke="#CBD5E1" stroke-width="1.4"/>')
+
+    for i in range(n):
+        x = gx(i)
+        yv = gy(dif[i])
+        top_y = min(yv, y_zero)
+        bh = max(abs(yv - y_zero), 1.5)
+        parts.append(f'<rect x="{x - bar_w/2:.1f}" y="{top_y:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" fill="#82A84B"/>')
+
+    if n > 1:
+        pts_d = " ".join(f"{gx(i):.1f},{gy(dif[i]):.1f}" for i in range(n))
+        parts.append(f'<polyline fill="none" stroke="#B7CB99" stroke-width="3.2" points="{pts_d}"/>')
+
+    fs = "10" if n >= 5 else "11"
+    for i in range(n):
+        x = gx(i)
+        yv = gy(dif[i])
+        parts.append(f'<circle cx="{x:.1f}" cy="{yv:.1f}" r="5.5" fill="#B7CB99"/>')
+
+        txt_d = f"-$ {abs(dif[i]):,.0f}" if dif[i] < 0 else f"$ {dif[i]:,.0f}"
+        parts.append(f'<text x="{x:.1f}" y="20" text-anchor="middle" font-size="{fs}" font-weight="bold" fill="#002856">{txt_d}</text>')
+
+        y_pct = min(yv + 17.0, h - pad_b - 4.0)
+        parts.append(f'<text x="{x:.1f}" y="{y_pct:.1f}" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#002856">{pct[i]:.1f}%</text>')
+        parts.append(f'<text x="{x:.1f}" y="{h - 12:.1f}" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#002856">{labels[i]}</text>')
+
+    parts.append('</svg>')
+    return "".join(parts)
+
+def dataframe_a_html_impresion(df_tabla, titulo_seccion, mostrar_total_ajuste=False):
+    if df_tabla is None or df_tabla.empty:
+        return ""
+    paleta = ['#E8F8F5', '#FEF9E7', '#F4ECF7', '#EBF5FB', '#FDEDEC', '#EAFAF1', '#FEF5E7', '#E8DAEF', '#D6EAF8', '#D5F5E3']
+    mapa_item = {}
+    if 'Ítem' in df_tabla.columns:
+        for idx_u, itm in enumerate(df_tabla['Ítem'].dropna().unique()):
+            mapa_item[itm] = paleta[idx_u % len(paleta)]
+
+    ths = "".join(f"<th>{html.escape(str(c))}</th>" for c in df_tabla.columns)
+    trs = []
+    for _, r in df_tabla.iterrows():
+        tds = []
+        bg_item = mapa_item.get(r.get('Ítem', ''), '#FFFFFF')
+        for c in df_tabla.columns:
+            val = r[c]
+            if pd.isna(val):
+                txt = ""
+                align = "left"
+            elif isinstance(val, (int, float, np.number)):
+                align = "right"
+                if "%" in c:
+                    txt = f"{val:.1f}%"
+                elif "Cant" in c:
+                    txt = f"{val:,.2f}"
+                else:
+                    txt = f"-${abs(val):,.0f}" if val < 0 else f"${val:,.0f}"
+            else:
+                align = "left"
+                txt = html.escape(str(val))
+            estilo_extra = f"background:{bg_item}; font-weight:700; color:#002856;" if c == 'Ítem' else ""
+            tds.append(f'<td style="text-align:{align}; {estilo_extra}">{txt}</td>')
+        trs.append(f"<tr>{''.join(tds)}</tr>")
+
+    fila_tot_html = ""
+    if mostrar_total_ajuste and 'Valor ajuste por precio unitario' in df_tabla.columns:
+        tot_aj = pd.to_numeric(df_tabla['Valor ajuste por precio unitario'], errors='coerce').fillna(0).sum()
+        txt_tot = f"-${abs(tot_aj):,.0f}" if tot_aj < 0 else f"${tot_aj:,.0f}"
+        fila_tot_html = f'<div style="background:#E2EFD9; padding:6px 12px; font-weight:800; color:#002856; text-align:right; font-size:11px; border:1px solid #C5E0B4; border-top:none;">Total Valor Ajuste por Precio Unitario Aplicable: {txt_tot}</div>'
+
+    return f"""
+    <div class="page-break"></div>
+    <div class="sec-title">{html.escape(titulo_seccion)}</div>
+    <table class="audit-tbl">
+        <thead><tr>{ths}</tr></thead>
+        <tbody>{''.join(trs)}</tbody>
+    </table>
+    {fila_tot_html}
+    """
+
+
+# ==========================================
+# EJECUCIÓN PRINCIPAL
+# ==========================================
 if uploaded_file is not None:
     try:
         # CÁLCULOS CAUSAS
@@ -283,7 +550,7 @@ if uploaded_file is not None:
             except Exception as e:
                 st.sidebar.warning(f"Error leyendo Causas: {e}")
                 
-        # CÁLCULOS SUCURSALES (Contrato eléctrico control: 51390192)
+        # CÁLCULOS SUCURSALES (Acepta 51390192 y 51390084 para control eléctrico)
         val_concretos_suc = 0.0
         val_concretos_ctrl = 0.0
         val_electrica_suc = 0.0
@@ -295,7 +562,6 @@ if uploaded_file is not None:
                     f.seek(0)
                     content = f.getvalue()
                     texto_busqueda = content.decode('utf-8', errors='ignore').upper()
-                    f.seek(0)
                     try:
                         dfs_s = pd.read_html(io.StringIO(content.decode('utf-8', errors='ignore')))
                         df_suc = dfs_s[0]
@@ -310,7 +576,7 @@ if uploaded_file is not None:
                         
                         if '51390140' in texto_busqueda: val_concretos_ctrl = total_val
                         elif '53740007' in texto_busqueda: val_concretos_suc = total_val
-                        elif '51390192' in texto_busqueda: val_electrica_ctrl = total_val
+                        elif '51390192' in texto_busqueda or '51390084' in texto_busqueda: val_electrica_ctrl = total_val
                         elif '53660006' in texto_busqueda: val_electrica_suc = total_val
                 except Exception as e:
                     st.sidebar.warning(f"Error leyendo archivo de sucursal {f.name}: {e}")
@@ -331,7 +597,7 @@ if uploaded_file is not None:
         st.markdown(f"""
         <div class="header-corporativo">
             <h1>AUDITORÍA DE COSTOS</h1>
-            <p>📁 {nombre_proyecto}</p>
+            <p>📁 {html.escape(nombre_proyecto)}</p>
         </div>
         """, unsafe_allow_html=True)
 
@@ -408,7 +674,7 @@ if uploaded_file is not None:
                         val_reajustes = limpiar_numero(row[c_proy_v])
 
         # ==========================================
-        # RESERVAR ESPACIOS EN EL ORDEN CORRECTO
+        # RESERVAR ESPACIOS SUPERIORES
         # ==========================================
         banner_container = st.container()
         chart_historico_container = st.container()
@@ -443,16 +709,13 @@ if uploaded_file is not None:
         df_aud['_COD_LIMPIO'] = limpiar_texto_celda(df_aud[col_cod]) if col_cod else pd.Series("", index=df_aud.index)
         df_aud['_UM_LIMPIA'] = limpiar_texto_celda(df_aud[col_um]) if col_um else pd.Series("", index=df_aud.index)
 
-        # Identificar filas de Capítulo/Resumen vs filas de Ítem padre vs filas de Insumo
         es_cap_o_res = df_aud['_DESC_LIMPIA'].str.match(r'^(\d{1,2}\s*[-]|TE-|COSTOS\s|TOTAL|SALDO\s+ANTICIPOS)', case=False, na=False)
-        # En HTML con colspan (ej. 'Totales', 'Saldo Anticipos'), Tipo repite la misma cadena larga de Descripción
         es_colspan_resumen = (df_aud['_TIPO_LIMPIO'] != "") & (df_aud['_TIPO_LIMPIO'] == df_aud['_DESC_LIMPIA'])
         es_cap_o_res = es_cap_o_res | es_colspan_resumen
 
         es_encabezado_item = (~es_cap_o_res) & (df_aud['_TIPO_LIMPIO'] == "") & (df_aud['_COD_LIMPIO'] == "") & (df_aud['_DESC_LIMPIA'] != "")
         es_insumo_real = (~es_cap_o_res) & (~es_encabezado_item) & ((df_aud['_TIPO_LIMPIO'] != "") | (df_aud['_COD_LIMPIO'] != ""))
 
-        # Propagar nombre del Ítem padre y sus marcas Norma1 / Norma2 hacia sus insumos hijos
         if col_item:
             s_item = limpiar_texto_celda(df_aud[col_item]).replace('', np.nan)
             df_aud['_ITEM_BASE'] = s_item.ffill().fillna("")
@@ -480,7 +743,6 @@ if uploaded_file is not None:
 
         df_insumos_aud = df_aud[es_insumo_real].copy()
 
-        # Almacén persistente de ediciones por proyecto en memoria
         if "saved_tables" not in st.session_state:
             st.session_state.saved_tables = {}
         if nombre_proyecto not in st.session_state.saved_tables:
@@ -599,9 +861,9 @@ if uploaded_file is not None:
 
         with tab_hist:
             st.markdown('<div class="subtitulo">📝 Digitación del Histórico de Proyecciones</div>', unsafe_allow_html=True)
-            st.info("Sube el archivo de Excel con el histórico o digítalo manualmente en la tabla.")
+            st.info("Sube tu Excel de Histórico / Desviación o agrega filas directamente en la tabla editable.")
             
-            uploaded_hist = st.file_uploader("📥 Subir archivo de Histórico (Opcional)", type=['xls', 'xlsx', 'csv'], key='hist_uploader')
+            uploaded_hist = st.file_uploader("📥 Subir archivo de Histórico o Desviación (Opcional)", type=['xls', 'xlsx', 'csv'], key='hist_uploader')
             
             if 'hist_data' not in st.session_state or st.session_state.get('hist_project') != nombre_proyecto:
                 if '5183' in str(nombre_proyecto) and 'VIDA PARK' in str(nombre_proyecto).upper():
@@ -619,40 +881,38 @@ if uploaded_file is not None:
                 st.session_state.hist_data = datos_por_defecto
                 st.session_state.hist_project = nombre_proyecto
 
-            if uploaded_hist is not None and st.session_state.get('last_uploaded_hist') != uploaded_hist.name:
-                try:
-                    if uploaded_hist.name.endswith('csv'):
-                        df_up = pd.read_csv(uploaded_hist)
-                    else:
-                        df_up, _, _ = leer_archivo_excel_o_html(uploaded_hist)
-                    
-                    cols_needed = ["Auditoría", "Valor PPTO +Adicionales", "Valor proyección"]
-                    if all(c in df_up.columns for c in cols_needed):
-                        st.session_state.hist_data = df_up[cols_needed].copy()
-                        st.session_state.last_uploaded_hist = uploaded_hist.name
-                        st.rerun()
-                    else:
-                        st.warning("El archivo no contiene las columnas requeridas.")
-                except Exception as e:
-                    st.error(f"Error procesando archivo histórico: {e}")
+            if uploaded_hist is not None:
+                id_hist = f"{uploaded_hist.name}_{uploaded_hist.size}"
+                if st.session_state.get('last_uploaded_hist') != id_hist:
+                    try:
+                        df_parsed_hist = leer_historico_subido(uploaded_hist, tot_pres)
+                        if df_parsed_hist is not None and not df_parsed_hist.empty:
+                            st.session_state.hist_data = df_parsed_hist
+                            st.session_state.last_uploaded_hist = id_hist
+                            st.rerun()
+                        else:
+                            st.warning("No se detectaron columnas de histórico ('Auditoría', 'Valor PPTO +Adicionales', 'Valor proyección') ni fila 'Total' por auditorías.")
+                    except Exception as e:
+                        st.error(f"Error procesando archivo histórico: {e}")
 
             hist_editado = st.data_editor(
                 st.session_state.hist_data,
                 num_rows="dynamic",
                 column_config={
                     "Auditoría": st.column_config.TextColumn(required=True),
-                    "Valor PPTO +Adicionales": st.column_config.NumberColumn(step=1),
-                    "Valor proyección": st.column_config.NumberColumn(step=1)
+                    "Valor PPTO +Adicionales": st.column_config.NumberColumn(step=1.0),
+                    "Valor proyección": st.column_config.NumberColumn(step=1.0)
                 },
                 use_container_width=True,
-                key="hist_editor_table"
+                key=f"hist_editor_table_{nombre_proyecto}"
             )
             
             st.session_state.hist_data = hist_editado
             
             df_mostrar = hist_editado.copy()
-            df_mostrar['Diferencia ($)'] = df_mostrar['Valor proyección'].diff().fillna(0)
-            df_mostrar['%'] = (df_mostrar['Diferencia ($)'] / df_mostrar['Valor proyección'].shift(1)).fillna(0) * 100
+            df_mostrar['Diferencia ($)'] = pd.to_numeric(df_mostrar['Valor proyección'], errors='coerce').diff().fillna(0.0)
+            prev_p = pd.to_numeric(df_mostrar['Valor proyección'], errors='coerce').shift(1).replace(0, np.nan)
+            df_mostrar['%'] = (df_mostrar['Diferencia ($)'] / prev_p).fillna(0.0) * 100.0
             
             st.markdown("**Vista Previa Numérica (Calculada Automáticamente):**")
             st.dataframe(
@@ -693,12 +953,12 @@ if uploaded_file is not None:
                 
                 st.markdown("**Cifras Financieras (En Miles)**")
                 chart_fin = alt.Chart(df_fin_melt).mark_bar().encode(
-                    x=alt.X('Capítulo:N', title="", axis=alt.Axis(labelAngle=-45)),
+                    x=alt.X('Capítulo:N', sort=capitulos_seleccionados, title="", axis=alt.Axis(labelAngle=-45, labelLimit=200)),
                     xOffset='Métrica:N', 
                     y=alt.Y('Valor:Q', title="Valor ($ Miles)", axis=alt.Axis(format="$,.0f")),
                     color=alt.Color('Métrica:N', scale=alt.Scale(domain=nombres_grafica, range=colores_coninsa), legend=alt.Legend(title="Métrica", orient="top")),
                     tooltip=['Capítulo', 'Métrica', alt.Tooltip('Valor:Q', title='Miles', format="$,.0f")]
-                )
+                ).properties(height=340)
                 st.altair_chart(chart_fin, use_container_width=True)
 
             cols_porcentajes = []
@@ -723,19 +983,22 @@ if uploaded_file is not None:
                 df_pct_melt['Posicion_Texto'] = df_pct_melt['Porcentaje'] / 2
                 
                 colores_pct = ["#E74C3C", "#3498DB"][:len(cols_porcentajes)]
+                ang_texto = 270 if len(capitulos_seleccionados) > 10 else 0
                 
                 st.markdown("**Índices de Ejecución (%)**")
                 base_pct = alt.Chart(df_pct_melt).encode(
-                    x=alt.X('Capítulo:N', title="", axis=alt.Axis(labelAngle=-45)),
+                    x=alt.X('Capítulo:N', sort=capitulos_seleccionados, title="", axis=alt.Axis(labelAngle=-45, labelLimit=200)),
                     xOffset='Métrica:N', 
                     color=alt.Color('Métrica:N', scale=alt.Scale(domain=nombres_pct, range=colores_pct), legend=alt.Legend(title="Indicador", orient="top")),
                     tooltip=['Capítulo', 'Métrica', alt.Tooltip('Porcentaje:Q', format=".1%")]
                 )
                 bar_pct = base_pct.mark_bar().encode(y=alt.Y('Porcentaje:Q', title="Porcentaje (%)", axis=alt.Axis(format=".0%")))
-                text_pct = base_pct.mark_text(align='center', baseline='middle', color='white', fontWeight='bold', fontSize=11).encode(
-                    y=alt.Y('Posicion_Texto:Q'), text=alt.Text('Porcentaje:Q', format=".1%")
+                text_pct = base_pct.transform_filter("datum.Porcentaje >= 0.08").mark_text(
+                    align='center', baseline='middle', color='white', fontWeight='bold', fontSize=9.5, angle=ang_texto
+                ).encode(
+                    y=alt.Y('Posicion_Texto:Q'), text=alt.Text('Porcentaje:Q', format=".0%")
                 )
-                chart_pct = (bar_pct + text_pct).configure_view(strokeWidth=0)
+                chart_pct = (bar_pct + text_pct).properties(height=340).configure_view(strokeWidth=0)
                 st.altair_chart(chart_pct, use_container_width=True)
                 
             elif not capitulos_seleccionados:
@@ -760,7 +1023,6 @@ if uploaded_file is not None:
                 st.warning("No se encontró la columna 'Norma1' en el archivo principal.")
             else:
                 df_c5 = df_insumos_aud.copy()
-                # Reconoce '☓' en el Ítem padre heredado o directamente en la fila del insumo
                 mask_n1 = tiene_x(df_c5['_NORMA1_PADRE']) | tiene_x(df_c5[col_norma1])
                 mask_cant = ~df_c5[c_proy_c].isin([0, 1]) if c_proy_c else True
                 df_c5 = df_c5[mask_n1 & mask_cant].copy()
@@ -768,7 +1030,7 @@ if uploaded_file is not None:
                 if df_c5.empty:
                     st.info("No se encontraron insumos con 'X' en Norma1 y Proyectado Cantidad diferente de 0 o 1.")
                 else:
-                    st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste por precio unitario** que no apliquen.")
+                    st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste PU ($)** que no apliquen.")
                     proy_c = df_c5[c_proy_c] if c_proy_c else 0.0
                     proy_v = df_c5[c_proy_v] if c_proy_v else 0.0
                     cont_c = df_c5[c_cont_c] if c_cont_c else 0.0
@@ -804,7 +1066,6 @@ if uploaded_file is not None:
                     df_res5_guardada = obtener_o_inicializar_tabla("tab_cons_proy", df_res5_base)
                     cols_bloqueadas_5 = [c for c in df_res5_guardada.columns if c not in ['Valor ajuste por precio unitario', 'Observaciones']]
 
-                    # Nota: en columnas editables numéricas se omite el prefijo '$' para evitar el bug validateInput de Streamlit al borrar celdas
                     cfg_5 = {
                         'Ítem': st.column_config.TextColumn(width="medium"),
                         'Descripción': st.column_config.TextColumn(width="large"),
@@ -857,7 +1118,7 @@ if uploaded_file is not None:
                 if df_c6.empty:
                     st.info("No se encontraron insumos con 'X' en Norma2 y Contratado Valor > Proyectado Valor.")
                 else:
-                    st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste por precio unitario** que no apliquen.")
+                    st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste PU ($)** que no apliquen.")
                     proy_c = df_c6[c_proy_c] if c_proy_c else 0.0
                     proy_v = df_c6[c_proy_v] if c_proy_v else 0.0
                     cont_c = df_c6[c_cont_c] if c_cont_c else 0.0
@@ -1006,7 +1267,7 @@ if uploaded_file is not None:
             if df_res7_base.empty:
                 st.info("No se encontraron insumos que cumplan los filtros para VR.U CONTRATADO <.")
             else:
-                st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste por precio unitario** que no apliquen.")
+                st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste PU ($)** que no apliquen.")
                 df_res7_guardada = obtener_o_inicializar_tabla("tab_vru_menor", df_res7_base)
                 cols_bloqueadas_7 = [c for c in df_res7_guardada.columns if c not in ['Valor ajuste por precio unitario', 'Observaciones']]
                 df_res7_edit = st.data_editor(
@@ -1028,7 +1289,7 @@ if uploaded_file is not None:
             if df_res8_base.empty:
                 st.info("No se encontraron insumos que cumplan los filtros para VR.U CONTRATADO >.")
             else:
-                st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste por precio unitario** que no apliquen.")
+                st.caption("💡 Puedes escribir en **Observaciones** y editar o borrar (`Supr`) celdas en **Valor ajuste PU ($)** que no apliquen.")
                 df_res8_guardada = obtener_o_inicializar_tabla("tab_vru_mayor", df_res8_base)
                 cols_bloqueadas_8 = [c for c in df_res8_guardada.columns if c not in ['Valor ajuste por precio unitario', 'Observaciones']]
                 df_res8_edit = st.data_editor(
@@ -1045,298 +1306,201 @@ if uploaded_file is not None:
                 st.markdown(f"<div style='background-color:#E2EFD9; padding:10px 15px; border-radius:6px; font-weight:bold; color:#002856; text-align:right;'>Total Valor Ajuste por Precio Unitario (Aplicable): <span style='font-size:1.15rem;'>$ {tot_aj8:,.0f}</span></div>", unsafe_allow_html=True)
 
         # ==========================================
-        # LLENADO DEL BANNER
+        # CONSTRUCCIÓN DEL BANNER Y COMPONENTES VISUALES REUTILIZABLES (PANTALLA + IMPRESIÓN)
         # ==========================================
-        with banner_container:
-            html_banner = f"""<div style="display: flex; flex-wrap: wrap; width: 100%; gap: 12px; font-family: sans-serif; margin-bottom: 20px; overflow-x: auto;">
-<div style="display: flex; flex: 2.8; min-width: 280px; background-color: #9DBB61; padding: 12px; border-radius: 8px; box-shadow: 2px 2px 5px rgba(0,0,0,0.1);">
+        html_banner = f"""<div class="no-break-print" style="display: flex; width: 100%; gap: 12px; font-family: sans-serif; margin-bottom: 18px;">
+<div style="display: flex; flex: 2.8; background-color: #9DBB61; padding: 12px; border-radius: 8px; box-shadow: 2px 2px 5px rgba(0,0,0,0.08);">
 <div style="flex: 1; text-align: center; border-right: 1px solid rgba(255,255,255,0.4); padding-right: 5px; display: flex; flex-direction: column; justify-content: center;">
 <div style="color: black; font-weight: 800; font-size: 0.9rem; line-height: 1.2;">Vr. PPTO<br>+Adicionales</div>
-<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px;">$ {(tot_pres/1000):,.0f}</div>
+<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px; white-space: nowrap;">$ {(tot_pres/1000):,.0f}</div>
 </div>
 <div style="flex: 1; text-align: center; padding-left: 5px; display: flex; flex-direction: column; justify-content: center;">
 <div style="color: black; font-weight: 800; font-size: 0.9rem; line-height: 1.2;"><br>Vr. Proyección</div>
-<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px;">$ {(tot_proy/1000):,.0f}</div>
+<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px; white-space: nowrap;">$ {(tot_proy/1000):,.0f}</div>
 </div>
-<div style="flex: 0.4; display: flex; align-items: center; justify-content: center; border-left: 4px solid white; margin-left: 10px; padding-left: 8px;">
+<div style="flex: 0.42; display: flex; align-items: center; justify-content: center; border-left: 4px solid white; margin-left: 8px; padding-left: 8px;">
 <span style="color: black; font-weight: 900; font-size: 1.15rem;">{idx_proy:,.0f}%</span>
 </div>
 </div>
-<div style="display: flex; flex-direction: column; flex: 4.2; min-width: 340px; gap: 8px;">
+<div style="display: flex; flex-direction: column; flex: 4.2; gap: 8px;">
 <div style="display: flex; gap: 8px; flex: 1;">
 <div style="flex: 1; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
 <div>
 <div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Consumido</div>
-<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(tot_cons/1000):,.0f}</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px; white-space: nowrap;">$ {(tot_cons/1000):,.0f}</div>
 </div>
-<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_cons:.0f}%</div>
+<div style="font-size: 1.05rem; color: #555; font-weight: bold; margin-left: 6px;">{pct_cons:.0f}%</div>
 </div>
 <div style="flex: 1; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
 <div>
 <div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Asegurado</div>
-<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(tot_aseg/1000):,.0f}</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px; white-space: nowrap;">$ {(tot_aseg/1000):,.0f}</div>
 </div>
-<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_aseg:.0f}%</div>
+<div style="font-size: 1.05rem; color: #555; font-weight: bold; margin-left: 6px;">{pct_aseg:.0f}%</div>
 </div>
 </div>
 <div style="display: flex; gap: 8px; flex: 1;">
-<div style="flex: 1.2; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
+<div style="flex: 1.25; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
 <div>
 <div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Por consumir</div>
-<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(por_consumir/1000):,.0f}</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px; white-space: nowrap;">$ {(por_consumir/1000):,.0f}</div>
 </div>
-<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_por_consumir:.0f}%</div>
+<div style="font-size: 1.05rem; color: #555; font-weight: bold; margin-left: 6px;">{pct_por_consumir:.0f}%</div>
 </div>
-<div style="flex: 0.9; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="flex: 0.88; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
 <div style="color: black; font-weight: 800; font-size: 0.8rem; text-align: center;">Imprevistos</div>
-<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px;">$ {(val_imprevistos/1000):,.0f}</div>
+<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px; white-space: nowrap;">$ {(val_imprevistos/1000):,.0f}</div>
 </div>
-<div style="flex: 0.9; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="flex: 0.88; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
 <div style="color: black; font-weight: 800; font-size: 0.8rem; text-align: center;">Reajustes</div>
-<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px;">$ {(val_reajustes/1000):,.0f}</div>
+<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px; white-space: nowrap;">$ {(val_reajustes/1000):,.0f}</div>
 </div>
 </div>
 </div>
-<div style="display: flex; flex-direction: column; flex: 3; min-width: 240px; gap: 8px;">
+<div style="display: flex; flex-direction: column; flex: 2.8; gap: 8px;">
 <div style="display: flex; gap: 8px; flex: 1;">
 <div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-<div style="font-weight: 800; color: black; font-size: 0.8rem;">% avance real</div>
+<div style="font-weight: 800; color: black; font-size: 0.78rem;">% avance real</div>
 <div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_av_real', '0.0')}%</div>
 </div>
 <div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-<div style="font-weight: 800; color: black; font-size: 0.8rem;">Días de atraso</div>
+<div style="font-weight: 800; color: black; font-size: 0.78rem;">Días de atraso</div>
 <div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_dias_atr', '0')}</div>
 </div>
 </div>
 <div style="display: flex; gap: 8px; flex: 1;">
 <div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-<div style="font-weight: 800; color: black; font-size: 0.8rem;">% avance programado</div>
+<div style="font-weight: 800; color: black; font-size: 0.78rem;">% avance programado</div>
 <div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_av_prog', '0.0')}%</div>
 </div>
 <div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-<div style="font-weight: 800; color: black; font-size: 0.8rem;">Meses faltantes</div>
+<div style="font-weight: 800; color: black; font-size: 0.78rem;">Meses faltantes</div>
 <div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('meses_falt', 0.0):.1f}</div>
 </div>
 </div>
 </div>
 </div>"""
+
+        with banner_container:
             st.markdown(html_banner, unsafe_allow_html=True)
 
-        # ==========================================
-        # LLENADO DE GRÁFICAS HISTÓRICAS Y SECCIÓN TRIPLE
-        # ==========================================
-        with chart_historico_container:
-            st.markdown('<div class="salto-impresion"></div>', unsafe_allow_html=True)
-            col_g1, col_g2 = st.columns(2)
-            
-            df_chart = st.session_state.hist_data.copy()
-            df_chart['Valor PPTO +Adicionales'] = df_chart['Valor PPTO +Adicionales'] / 1000
-            df_chart['Valor proyección'] = df_chart['Valor proyección'] / 1000
-            
-            with col_g1:
-                st.markdown('<div class="titulo-tabla" style="margin-top:0; color:#002856;">Movimiento proyecciones:</div>', unsafe_allow_html=True)
-                df_melt_hist = df_chart.melt(id_vars='Auditoría', value_vars=['Valor PPTO +Adicionales', 'Valor proyección'], var_name='Indicador', value_name='Valor')
-                
-                orden_x = list(df_chart['Auditoría'])
-                base_line = alt.Chart(df_melt_hist).encode(
-                    x=alt.X('Auditoría:N', sort=orden_x, title="", axis=alt.Axis(labelAngle=0, grid=False, domainOpacity=0)),
-                    color=alt.Color('Indicador:N', scale=alt.Scale(domain=['Valor PPTO +Adicionales', 'Valor proyección'], range=['#2E86C1', '#8CC63F']), legend=alt.Legend(title="", orient="bottom"))
-                )
-                
-                lines = base_line.mark_line(point=alt.OverlayMarkDef(size=80, filled=True, opacity=1), strokeWidth=3).encode(
-                    y=alt.Y('Valor:Q', title="", axis=alt.Axis(labels=False, ticks=False, grid=True, domainOpacity=0), scale=alt.Scale(zero=False))
-                )
-                
-                labels_proy = base_line.transform_filter(alt.datum.Indicador == 'Valor proyección').mark_text(
-                    align='center', baseline='bottom', dy=-12, fontWeight='bold', fontSize=11, color='#8CC63F'
-                ).encode(
-                    y=alt.Y('Valor:Q'), text=alt.Text('Valor:Q', format="$,.0f")
-                )
-                
-                labels_ppto = base_line.transform_filter(alt.datum.Indicador == 'Valor PPTO +Adicionales').mark_text(
-                    align='center', baseline='top', dy=12, fontWeight='bold', fontSize=11, color='#2E86C1'
-                ).encode(
-                    y=alt.Y('Valor:Q'), text=alt.Text('Valor:Q', format="$,.0f")
-                )
-                
-                chart1 = (lines + labels_proy + labels_ppto).properties(height=280).configure_view(strokeWidth=0)
-                st.altair_chart(chart1, use_container_width=True)
+        # Generar SVGs de Movimiento y Desviación + bloques inferiores
+        svg_mov = generar_svg_movimiento(st.session_state.hist_data)
+        svg_desv = generar_svg_desviacion(st.session_state.hist_data)
 
-            with col_g2:
-                st.markdown('<div class="titulo-tabla" style="margin-top:0; color:#002856;">Desviación proyecciones:</div>', unsafe_allow_html=True)
-                
-                if len(df_chart) > 1:
-                    df_chart['Diferencia'] = df_chart['Valor proyección'].diff().fillna(0)
-                    df_chart['Porcentaje'] = (df_chart['Diferencia'] / df_chart['Valor proyección'].shift(1)).fillna(0)
-                    
-                    data_chart2 = df_chart.iloc[1:].copy() 
-                    orden_x2 = list(data_chart2['Auditoría'])
-                    
-                    base2 = alt.Chart(data_chart2).encode(
-                        x=alt.X('Auditoría:N', sort=orden_x2, title="", axis=alt.Axis(labelAngle=0, grid=False, domainOpacity=0))
-                    )
-                    
-                    bar = base2.mark_bar(size=35, color='#8CC63F').encode(
-                        y=alt.Y('Diferencia:Q', title="", axis=alt.Axis(labels=False, ticks=False, grid=True, domainOpacity=0))
-                    )
-                    
-                    text_bar_pos = base2.transform_filter(alt.datum.Diferencia >= 0).mark_text(
-                        align='center', baseline='bottom', dy=-15, fontWeight='bold', color='#002856', fontSize=11
-                    ).encode(
-                        y=alt.Y('Diferencia:Q'), text=alt.Text('Diferencia:Q', format="$,.0f")
-                    )
-                    
-                    text_bar_neg = base2.transform_filter(alt.datum.Diferencia < 0).mark_text(
-                        align='center', baseline='top', dy=15, fontWeight='bold', color='#002856', fontSize=11
-                    ).encode(
-                        y=alt.Y('Diferencia:Q'), text=alt.Text('Diferencia:Q', format="$,.0f")
-                    )
-                    
-                    line2 = base2.mark_line(color='#B5C689', strokeWidth=3, point=alt.OverlayMarkDef(color='#B5C689', size=80, filled=True, opacity=1)).encode(
-                        y=alt.Y('Porcentaje:Q', title="", axis=alt.Axis(labels=False, ticks=False, grid=False, domainOpacity=0))
-                    )
-                    
-                    text_line_pos = base2.transform_filter(alt.datum.Porcentaje >= 0).mark_text(
-                        align='center', baseline='top', dy=15, fontWeight='bold', color='#002856', fontSize=11
-                    ).encode(
-                        y=alt.Y('Porcentaje:Q'), text=alt.Text('Porcentaje:Q', format=".1%")
-                    )
-                    
-                    text_line_neg = base2.transform_filter(alt.datum.Porcentaje < 0).mark_text(
-                        align='center', baseline='bottom', dy=-15, fontWeight='bold', color='#002856', fontSize=11
-                    ).encode(
-                        y=alt.Y('Porcentaje:Q'), text=alt.Text('Porcentaje:Q', format=".1%")
-                    )
-                    
-                    chart2 = alt.layer(bar + text_bar_pos + text_bar_neg, line2 + text_line_pos + text_line_neg).resolve_scale(y='independent').properties(height=280).configure_view(strokeWidth=0)
-                    st.altair_chart(chart2, use_container_width=True)
-                else:
-                    st.info("Agrega más de una auditoría en la Hoja 4 para ver la gráfica de desviación.")
-
-            st.markdown("<hr style='margin-top: 5px; margin-bottom: 20px;'>", unsafe_allow_html=True)
+        html_ah = ""
+        if c_pres_v and c_proy_v and not df_capitulos.empty:
+            df_diff = df_capitulos[[col_desc, c_pres_v, c_proy_v]].copy()
+            # Excluir capítulo 39 de control de obra para reflejar ahorros/desfases operativos reales
+            df_diff = df_diff[~df_diff[col_desc].astype(str).str.strip().str.startswith('39')]
+            df_diff['Diferencia'] = df_diff[c_proy_v] - df_diff[c_pres_v]
             
-            # --- SECCIÓN TRIPLE: AHORROS, POR CONSUMIR Y SUCURSALES ---
-            col_bot1, col_bot2, col_bot3 = st.columns([1.3, 1, 1])
+            df_ahorros = df_diff[df_diff['Diferencia'] < 0].sort_values(by='Diferencia', ascending=True).head(3)
+            df_desfases = df_diff[df_diff['Diferencia'] > 0].sort_values(by='Diferencia', ascending=False).head(3)
             
-            # --- 1. AHORROS Y DESFASES ---
-            with col_bot1:
-                if c_pres_v and c_proy_v and not df_capitulos.empty:
-                    df_diff = df_capitulos[[col_desc, c_pres_v, c_proy_v]].copy()
-                    df_diff['Diferencia'] = df_diff[c_proy_v] - df_diff[c_pres_v]
-                    
-                    df_ahorros = df_diff[df_diff['Diferencia'] < 0].sort_values(by='Diferencia', ascending=True).head(3)
-                    df_desfases = df_diff[df_diff['Diferencia'] > 0].sort_values(by='Diferencia', ascending=False).head(3)
-                    
-                    html_ah = "<div style='font-family: sans-serif;'>"
-                    html_ah += "<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 10px;'>Capítulos con ahorros y desfases respecto al PPTO:</div>"
-                    
-                    max_ah = abs(df_ahorros['Diferencia'].min()) if not df_ahorros.empty else 1
-                    if max_ah == 0: max_ah = 1
-                    
-                    max_des = df_desfases['Diferencia'].max() if not df_desfases.empty else 1
-                    if max_des == 0: max_des = 1
-                    
-                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.9rem; margin-top: 5px; margin-bottom: 8px;'>Ahorros</div>"
-                    for _, row in df_ahorros.iterrows():
-                        val = row['Diferencia']
-                        width = (abs(val) / max_ah) * 100
-                        html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
-<div style="flex: 4; text-align: right; padding-right: 8px; font-size: 0.8rem; color: #002856; text-transform: uppercase; word-break: break-word;">{str(row[col_desc]).strip()}</div>
+            html_ah = "<div style='font-family: sans-serif;'>"
+            html_ah += "<div style='color: #002856; font-size: 1.02rem; font-weight: 800; margin-bottom: 8px;'>Capítulos con ahorros y desfases respecto al PPTO:</div>"
+            
+            max_ah = abs(df_ahorros['Diferencia'].min()) if not df_ahorros.empty else 1
+            if max_ah == 0: max_ah = 1
+            max_des = df_desfases['Diferencia'].max() if not df_desfases.empty else 1
+            if max_des == 0: max_des = 1
+            
+            html_ah += "<div style='background:#F2F4F4; padding:3px; text-align:center; color:#002856; font-weight:900; font-size:0.88rem; margin-bottom:6px;'>Ahorros</div>"
+            for _, row in df_ahorros.iterrows():
+                val = row['Diferencia']
+                width = (abs(val) / max_ah) * 100
+                html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
+<div style="flex: 4.2; text-align: right; padding-right: 8px; font-size: 0.78rem; color: #002856; text-transform: uppercase;">{html.escape(str(row[col_desc]).strip())}</div>
 <div style="flex: 1.8; text-align: right; padding-right: 8px; font-size: 0.8rem; font-weight: bold; color: #002856; white-space: nowrap;">-${abs(val):,.0f}</div>
-<div style="flex: 3.2;">
-<div style="background-color: #087E78; height: 15px; width: {width}%;"></div>
-</div>
+<div style="flex: 3;"><div style="background-color: #087E78; height: 14px; width: {width:.1f}%;"></div></div>
 </div>'''
-                    
-                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.9rem; margin-top: 12px; margin-bottom: 8px;'>Desfases</div>"
-                    for _, row in df_desfases.iterrows():
-                        val = row['Diferencia']
-                        width = (val / max_des) * 100
-                        html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
-<div style="flex: 4; text-align: right; padding-right: 8px; font-size: 0.8rem; color: #002856; text-transform: uppercase; word-break: break-word;">{str(row[col_desc]).strip()}</div>
+            
+            html_ah += "<div style='background:#F2F4F4; padding:3px; text-align:center; color:#002856; font-weight:900; font-size:0.88rem; margin-top:10px; margin-bottom:6px;'>Desfases</div>"
+            for _, row in df_desfases.iterrows():
+                val = row['Diferencia']
+                width = (val / max_des) * 100
+                html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
+<div style="flex: 4.2; text-align: right; padding-right: 8px; font-size: 0.78rem; color: #002856; text-transform: uppercase;">{html.escape(str(row[col_desc]).strip())}</div>
 <div style="flex: 1.8; text-align: right; padding-right: 8px; font-size: 0.8rem; font-weight: bold; color: #002856; white-space: nowrap;">${val:,.0f}</div>
-<div style="flex: 3.2;">
-<div style="background-color: #8CC63F; height: 15px; width: {width}%;"></div>
-</div>
+<div style="flex: 3;"><div style="background-color: #8CC63F; height: 14px; width: {width:.1f}%;"></div></div>
 </div>'''
-                    html_ah += "</div>"
-                    st.markdown(html_ah, unsafe_allow_html=True)
-                    
-            # --- 2. POR CONSUMIR ---
-            with col_bot2:
-                if c_proy_v and c_cons_v and not df_capitulos.empty:
-                    df_por_cons = df_capitulos[[col_desc, c_proy_v, c_cons_v]].copy()
-                    df_por_cons = df_por_cons[~df_por_cons[col_desc].astype(str).str.strip().str.startswith('39')]
-                    df_por_cons['Por_Consumir'] = df_por_cons[c_proy_v] - df_por_cons[c_cons_v]
-                    df_top4_cons = df_por_cons.sort_values(by='Por_Consumir', ascending=False).head(4)
-                    
-                    html_pc = "<div style='font-family: sans-serif;'>"
-                    html_pc += "<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 12px;'>Capítulos por consumir - mayor valor:</div>"
-                    
-                    max_pc = df_top4_cons['Por_Consumir'].max() if not df_top4_cons.empty else 1
-                    if max_pc <= 0: max_pc = 1
-                    
-                    for _, row in df_top4_cons.iterrows():
-                        val = row['Por_Consumir']
-                        width = (val / max_pc) * 100 if val > 0 else 0
-                        desc_limpio = str(row[col_desc]).strip().upper()
-                        
-                        html_pc += f'''<div style="margin-bottom: 10px;">
-<div style="text-align: center; font-size: 0.82rem; font-weight: bold; color: #002856; margin-bottom: 2px; word-break: break-word;">{desc_limpio}</div>
+            html_ah += "</div>"
+
+        html_pc = ""
+        if c_proy_v and c_cons_v and not df_capitulos.empty:
+            df_por_cons = df_capitulos[[col_desc, c_proy_v, c_cons_v]].copy()
+            df_por_cons = df_por_cons[~df_por_cons[col_desc].astype(str).str.strip().str.startswith('39')]
+            df_por_cons['Por_Consumir'] = df_por_cons[c_proy_v] - df_por_cons[c_cons_v]
+            df_top4_cons = df_por_cons.sort_values(by='Por_Consumir', ascending=False).head(4)
+            
+            html_pc = "<div style='font-family: sans-serif;'>"
+            html_pc += "<div style='color: #002856; font-size: 1.02rem; font-weight: 800; margin-bottom: 10px;'>Capítulos por consumir - mayor valor:</div>"
+            
+            max_pc = df_top4_cons['Por_Consumir'].max() if not df_top4_cons.empty else 1
+            if max_pc <= 0: max_pc = 1
+            
+            for _, row in df_top4_cons.iterrows():
+                val = row['Por_Consumir']
+                width = (val / max_pc) * 100 if val > 0 else 0
+                desc_limpio = html.escape(str(row[col_desc]).strip().upper())
+                html_pc += f'''<div style="margin-bottom: 8px;">
+<div style="text-align: center; font-size: 0.8rem; font-weight: bold; color: #002856; margin-bottom: 2px;">{desc_limpio}</div>
 <div style="display: flex; align-items: center;">
-<div style="flex: 1.2; text-align: right; padding-right: 8px; font-size: 0.85rem; font-weight: 600; color: #002856; white-space: nowrap;">${val:,.0f}</div>
-<div style="flex: 1.8;">
-<div style="background-color: #DDE5B6; height: 16px; width: {width}%;"></div>
-</div>
+<div style="flex: 1.2; text-align: right; padding-right: 8px; font-size: 0.84rem; font-weight: 600; color: #002856; white-space: nowrap;">${val:,.0f}</div>
+<div style="flex: 1.8;"><div style="background-color: #DDE5B6; height: 15px; width: {width:.1f}%;"></div></div>
 </div>
 </div>'''
-                    html_pc += "</div>"
-                    st.markdown(html_pc, unsafe_allow_html=True)
+            html_pc += "</div>"
 
-            # --- 3. COSTEO ENTRE SUCURSALES ---
-            with col_bot3:
-                def fmt_miles(val):
-                    v = val / 1000.0
-                    return f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
+        def fmt_miles(val):
+            v = val / 1000.0
+            return f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
 
-                color_conc = "#8CC63F" if round(abs(dif_concretos/1000)) == 0 else "#E74C3C"
-                color_elec = "#8CC63F" if round(abs(dif_electrica/1000)) == 0 else "#E74C3C"
+        color_conc = "#8CC63F" if round(abs(dif_concretos/1000)) == 0 else "#E74C3C"
+        color_elec = "#8CC63F" if round(abs(dif_electrica/1000)) == 0 else "#E74C3C"
 
-                html_suc = f"""<div style='font-family: sans-serif;'>
-<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 12px;'>Costeo entre sucursales:</div>
-<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding-top: 5px; padding-bottom: 5px;'>
-<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.9rem; margin-bottom: 5px;'>UIV Concretos</div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
-<span>UIV Concretos</span><span>{fmt_miles(val_concretos_suc)}</span>
+        html_suc = f"""<div style='font-family: sans-serif;'>
+<div style='color: #002856; font-size: 1.02rem; font-weight: 800; margin-bottom: 10px;'>Costeo entre sucursales:</div>
+<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding: 5px 0;'>
+<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.88rem; margin-bottom: 4px;'>UIV Concretos</div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.8rem; color: #333;'><span>UIV Concretos</span><span>{fmt_miles(val_concretos_suc)}</span></div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.8rem; color: #333;'><span>Control</span><span>{fmt_miles(val_concretos_ctrl)}</span></div>
+<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.84rem; font-weight: bold; color: {color_conc}; border-top: 1px dashed #ccc; margin-top: 2px;'><span>Diferencia</span><span>{fmt_miles(dif_concretos)}</span></div>
 </div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
-<span>Control</span><span>{fmt_miles(val_concretos_ctrl)}</span>
-</div>
-<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.85rem; font-weight: bold; color: {color_conc}; border-top: 1px dashed #ccc; margin-top: 2px;'>
-<span>Diferencia</span><span>{fmt_miles(dif_concretos)}</span>
-</div>
-</div>
-<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding-top: 5px; padding-bottom: 5px; margin-top: 12px;'>
-<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.9rem; margin-bottom: 5px;'>UIV Eléctrica</div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
-<span>UIV Eléctrica</span><span>{fmt_miles(val_electrica_suc)}</span>
-</div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
-<span>Control</span><span>{fmt_miles(val_electrica_ctrl)}</span>
-</div>
-<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.85rem; font-weight: bold; color: {color_elec}; border-top: 1px dashed #ccc; margin-top: 2px;'>
-<span>Diferencia</span><span>{fmt_miles(dif_electrica)}</span>
-</div>
+<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding: 5px 0; margin-top: 10px;'>
+<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.88rem; margin-bottom: 4px;'>UIV Eléctrica</div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.8rem; color: #333;'><span>UIV Eléctrica</span><span>{fmt_miles(val_electrica_suc)}</span></div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.8rem; color: #333;'><span>Control</span><span>{fmt_miles(val_electrica_ctrl)}</span></div>
+<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.84rem; font-weight: bold; color: {color_elec}; border-top: 1px dashed #ccc; margin-top: 2px;'><span>Diferencia</span><span>{fmt_miles(dif_electrica)}</span></div>
 </div>
 </div>"""
+
+        with chart_historico_container:
+            col_g1, col_g2 = st.columns(2)
+            with col_g1:
+                st.markdown('<div class="titulo-tabla" style="margin-top:0;">Movimiento proyecciones:</div>', unsafe_allow_html=True)
+                st.markdown(svg_mov, unsafe_allow_html=True)
+            with col_g2:
+                st.markdown('<div class="titulo-tabla" style="margin-top:0;">Desviación proyecciones:</div>', unsafe_allow_html=True)
+                if svg_desv:
+                    st.markdown(svg_desv, unsafe_allow_html=True)
+                else:
+                    st.info("Sube el archivo de Histórico o agrega más de una auditoría en la Hoja 4 para visualizar la desviación.")
+
+            st.markdown("<hr style='margin-top: 14px; margin-bottom: 16px;'>", unsafe_allow_html=True)
+            col_b1, col_b2, col_b3 = st.columns([1.3, 1, 1])
+            with col_b1:
+                if html_ah: st.markdown(html_ah, unsafe_allow_html=True)
+            with col_b2:
+                if html_pc: st.markdown(html_pc, unsafe_allow_html=True)
+            with col_b3:
                 st.markdown(html_suc, unsafe_allow_html=True)
-                
-            st.markdown("<hr style='margin-top: 20px; margin-bottom: 30px;'>", unsafe_allow_html=True)
+            st.markdown("<hr style='margin-top: 16px; margin-bottom: 24px;'>", unsafe_allow_html=True)
 
         # ==========================================
-        # FIRMA DEL AUDITOR, EXPORTACIÓN EXCEL Y BOTÓN DE IMPRIMIR
+        # FIRMA DEL AUDITOR, EXPORTACIÓN EXCEL E IMPRESIÓN EJECUTIVA PDF
         # ==========================================
-        st.markdown('<div class="salto-impresion"></div>', unsafe_allow_html=True)
         st.markdown('<div class="subtitulo">📝 CIERRE Y FIRMA EN OBRA</div>', unsafe_allow_html=True)
         
         col_izq, col_der = st.columns([2, 1])
@@ -1345,15 +1509,35 @@ if uploaded_file is not None:
         with col_der:
             nombre_auditor = st.text_input("👤 Nombre del Auditor Responsable:")
             st.write("**Firma:**")
-            st_canvas(fill_color="rgba(140, 198, 63, 0.3)", stroke_width=2, stroke_color="#002856", background_color="#ffffff", height=150, width=300, drawing_mode="freedraw", key="canvas")
+            canvas_res = st_canvas(
+                fill_color="rgba(140, 198, 63, 0.3)",
+                stroke_width=2,
+                stroke_color="#002856",
+                background_color="#ffffff",
+                height=150,
+                width=300,
+                drawing_mode="freedraw",
+                key="canvas"
+            )
+
+        firma_img_html = "<div style='height:80px; border-bottom:1px solid #002856;'></div>"
+        if canvas_res is not None and canvas_res.image_data is not None:
+            try:
+                im_pil = Image.fromarray(canvas_res.image_data.astype('uint8'), 'RGBA')
+                buf_sig = io.BytesIO()
+                im_pil.save(buf_sig, format='PNG')
+                b64_sig = base64.b64encode(buf_sig.getvalue()).decode('utf-8')
+                firma_img_html = f"<img src='data:image/png;base64,{b64_sig}' style='height:85px; border-bottom:1px solid #002856;'/>"
+            except Exception:
+                pass
             
-        col_bot1, col_bot2, col_bot3 = st.columns([1, 1, 1])
-        with col_bot1:
+        col_act1, col_act2, col_act3 = st.columns([1, 1, 1])
+        with col_act1:
             if st.button("💾 Guardar Auditoría", type="primary", use_container_width=True):
                 st.session_state["auditoria_guardada_flag"] = True
                 st.success(f"Auditoría y observaciones guardadas con éxito por {nombre_auditor if nombre_auditor else 'el auditor'}.")
 
-        with col_bot2:
+        with col_act2:
             buffer_excel = io.BytesIO()
             with pd.ExcelWriter(buffer_excel, engine='openpyxl') as writer:
                 tablas_guardadas = st.session_state.saved_tables.get(nombre_proyecto, {})
@@ -1387,30 +1571,125 @@ if uploaded_file is not None:
                 use_container_width=True
             )
                 
-        with col_bot3:
+        with col_act3:
+            # Construir documento HTML ejecutivo horizontal listo para impresión / PDF
+            tablas_proy = st.session_state.saved_tables.get(nombre_proyecto, {})
+            secciones_impresion = []
+            if "capitulos_1" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["capitulos_1"], "RESUMEN DE CAPÍTULOS — PROYECTADO VS PRESUPUESTADO (EN MILES)"))
+            if "capitulos_2" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["capitulos_2"], "RESUMEN DE CAPÍTULOS — ASEGURADO VS PROYECTADO (EN MILES)"))
+            if "tab_cons_proy" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["tab_cons_proy"], "AUDITORÍA DETALLADA — CONSUMO > PROYEC ITEMS", mostrar_total_ajuste=True))
+            if "tab_aseg_proy" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["tab_aseg_proy"], "AUDITORÍA DETALLADA — ASEGURADO > PROYEC ITEMS", mostrar_total_ajuste=True))
+            if "tab_vru_menor" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["tab_vru_menor"], "AUDITORÍA DETALLADA — VR.U CONTRATADO < (<= -$1.000.000)", mostrar_total_ajuste=True))
+            if "tab_vru_mayor" in tablas_proy:
+                secciones_impresion.append(dataframe_a_html_impresion(tablas_proy["tab_vru_mayor"], "AUDITORÍA DETALLADA — VR.U CONTRATADO > (>= $1.000.000)", mostrar_total_ajuste=True))
+
+            desv_print_box = svg_desv if svg_desv else "<div style='height:210px; display:flex; align-items:center; justify-content:center; border:1px solid #E5E8E8; border-radius:6px; color:#666; font-size:12px;'>Sin auditorías previas registradas en Histórico</div>"
+            fecha_rep = val_f_auditoria.strftime("%d/%m/%Y") if val_f_auditoria else datetime.today().strftime("%d/%m/%Y")
+
+            reporte_html = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Informe Ejecutivo Auditoría - {html.escape(nombre_proyecto)}</title>
+<style>
+@page {{ size: landscape; margin: 8mm 10mm; }}
+* {{ box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }}
+body {{ font-family: Arial, Helvetica, sans-serif; margin: 0; padding: 0; color: #222; background: #fff; }}
+.hdr {{ background: #002856; color: #fff; padding: 14px 20px; border-radius: 8px; border-bottom: 5px solid #8CC63F; display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }}
+.hdr h1 {{ margin: 0; font-size: 20px; letter-spacing: 0.5px; }}
+.hdr .proy {{ color: #8CC63F; font-size: 14px; font-weight: 700; margin-top: 3px; }}
+.hdr .meta {{ text-align: right; font-size: 11px; color: #E2EFD9; }}
+.grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 12px; align-items: start; }}
+.grid-3 {{ display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 14px; margin-top: 8px; align-items: start; }}
+.chart-title {{ color: #002856; font-size: 13px; font-weight: 800; margin-bottom: 4px; }}
+.page-break {{ page-break-before: always; }}
+.sec-title {{ color: #002856; font-size: 14px; font-weight: 800; border-bottom: 2px solid #8CC63F; padding-bottom: 4px; margin-bottom: 8px; margin-top: 4px; }}
+table.audit-tbl {{ width: 100%; border-collapse: collapse; font-size: 8.5px; table-layout: auto; }}
+table.audit-tbl thead {{ display: table-header-group; }}
+table.audit-tbl th {{ background: #002856; color: #fff; padding: 5px 4px; border: 1px solid #002856; text-align: center; font-weight: 700; }}
+table.audit-tbl td {{ padding: 4px 4px; border: 1px solid #D5D8DC; vertical-align: middle; word-break: break-word; }}
+table.audit-tbl tr:nth-child(even) {{ background: #F9FBFD; }}
+table.audit-tbl tr {{ page-break-inside: avoid; }}
+.cierre-box {{ margin-top: 18px; border: 1px solid #CBD5E1; border-radius: 6px; padding: 14px; display: grid; grid-template-columns: 2fr 1fr; gap: 20px; page-break-inside: avoid; }}
+</style>
+</head>
+<body>
+    <div class="hdr">
+        <div>
+            <h1>AUDITORÍA DE COSTOS — CONINSA</h1>
+            <div class="proy">{html.escape(nombre_proyecto)}</div>
+        </div>
+        <div class="meta">
+            <div><strong>Fecha de Auditoría:</strong> {fecha_rep}</div>
+            <div><strong>Cifras Resumen:</strong> En Miles ($ COP)</div>
+        </div>
+    </div>
+    {html_banner}
+    <div class="grid-2">
+        <div><div class="chart-title">Movimiento proyecciones:</div>{svg_mov}</div>
+        <div><div class="chart-title">Desviación proyecciones:</div>{desv_print_box}</div>
+    </div>
+    <hr style="border:none; border-top:1px solid #E0E4E8; margin:8px 0;">
+    <div class="grid-3">
+        <div>{html_ah}</div>
+        <div>{html_pc}</div>
+        <div>{html_suc}</div>
+    </div>
+    {''.join(secciones_impresion)}
+    <div class="cierre-box">
+        <div>
+            <div style="color:#002856; font-weight:800; font-size:12px; margin-bottom:6px;">Conclusiones Generales de la Auditoría:</div>
+            <div style="font-size:11px; white-space:pre-wrap; min-height:70px; color:#333;">{html.escape(obs) if obs else 'Sin observaciones generales registradas.'}</div>
+        </div>
+        <div style="text-align:center;">
+            {firma_img_html}
+            <div style="font-weight:800; color:#002856; font-size:11px; margin-top:4px;">{html.escape(nombre_auditor) if nombre_auditor else 'Auditor Responsable'}</div>
+            <div style="font-size:10px; color:#666;">Firma de Cierre en Obra</div>
+        </div>
+    </div>
+</body>
+</html>"""
+
+            payload_json = json.dumps(reporte_html)
             components.html(
-                """
+                f"""
                 <script>
-                function printPage() {
-                    try { window.parent.print(); } 
-                    catch (e) {
-                        try { window.top.print(); } 
-                        catch (e2) { window.print(); }
-                    }
-                }
+                const reportHtml = {payload_json};
+                function imprimirEjecutivo() {{
+                    const w = window.open('', '_blank', 'width=1250,height=850');
+                    if (!w) {{
+                        alert('Por favor permite las ventanas emergentes en tu navegador para generar el PDF ejecutivo.');
+                        return;
+                    }}
+                    w.document.open();
+                    w.document.write(reportHtml);
+                    w.document.close();
+                    w.focus();
+                    setTimeout(function() {{
+                        w.print();
+                    }}, 450);
+                }}
                 </script>
-                <button onclick="printPage()" style="
+                <button onclick="imprimirEjecutivo()" style="
                     background-color:#002856;
                     color:white;
-                    padding:10px 20px;
+                    padding:9px 16px;
                     border:none;
-                    border-radius:5px;
+                    border-radius:6px;
                     cursor:pointer;
                     font-weight:bold;
+                    font-size:14px;
                     font-family:sans-serif;
                     width: 100%;
-                ">🖨️ Imprimir Reporte (o Ctrl+P)</button>
-                """, height=55
+                    height: 40px;
+                ">🖨️ Imprimir Reporte Ejecutivo (PDF)</button>
+                """,
+                height=46
             )
 
     except Exception as e:
