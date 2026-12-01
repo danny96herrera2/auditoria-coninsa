@@ -19,40 +19,40 @@ st.markdown("""
 .stApp { background-color: #f4f6f9; }
 .header-corporativo {
     background-color: #002856;
-    padding: 30px;
+    padding: 25px;
     border-radius: 10px;
     border-bottom: 6px solid #8CC63F;
-    margin-bottom: 30px;
+    margin-bottom: 25px;
     text-align: center;
     box-shadow: 0px 4px 15px rgba(0, 0, 0, 0.1);
 }
 .header-corporativo h1 {
     color: #FFFFFF !important;
-    font-size: 2.8rem;
+    font-size: 2.5rem;
     font-weight: 800;
     margin: 0;
     text-transform: uppercase;
 }
 .header-corporativo p {
     color: #8CC63F !important;
-    font-size: 1.5rem;
-    margin-top: 10px;
+    font-size: 1.4rem;
+    margin-top: 8px;
     font-weight: 600;
 }
 .subtitulo {
     color: #002856;
-    font-size: 1.6rem;
+    font-size: 1.5rem;
     font-weight: bold;
     margin-bottom: 15px;
-    margin-top: 40px;
+    margin-top: 30px;
     border-bottom: 2px solid #8CC63F;
     padding-bottom: 5px;
 }
 .titulo-tabla {
     color: #002856;
-    font-size: 1.3rem;
+    font-size: 1.2rem;
     font-weight: bold;
-    margin-top: 25px;
+    margin-top: 20px;
     margin-bottom: 10px;
 }
 /* REGLAS MÁGICAS PARA IMPRESIÓN (PDF) */
@@ -96,12 +96,38 @@ def leer_archivo_excel_o_html(file_obj):
             
     # 2. Intentar como Excel real (.xlsx o .xls)
     if file_obj.name.lower().endswith('.xlsx'):
-        return pd.read_excel(io.BytesIO(content), engine='openpyxl'), False
+        df_ex = pd.read_excel(io.BytesIO(content), engine='openpyxl', header=None)
     else:
         try:
-            return pd.read_excel(io.BytesIO(content), engine='xlrd'), False
+            df_ex = pd.read_excel(io.BytesIO(content), engine='xlrd', header=None)
         except Exception:
-            return pd.read_excel(io.BytesIO(content), engine='openpyxl'), False
+            df_ex = pd.read_excel(io.BytesIO(content), engine='openpyxl', header=None)
+            
+    # Detectar fila de encabezados en Excel real (busca "Descripción")
+    fila_hdr = None
+    for i in range(min(15, len(df_ex))):
+        row_str = " ".join(df_ex.iloc[i].astype(str).values).upper()
+        if "DESCRIP" in row_str and ("VALOR" in row_str or "CANTIDAD" in row_str):
+            fila_hdr = i
+            break
+            
+    if fila_hdr is not None and fila_hdr > 0:
+        row_sup = df_ex.iloc[fila_hdr - 1].ffill().fillna("").astype(str).str.strip()
+        row_inf = df_ex.iloc[fila_hdr].fillna("").astype(str).str.strip()
+        nuevas_cols = []
+        for s, inf in zip(row_sup, row_inf):
+            if s and inf and s.upper() != inf.upper():
+                nuevas_cols.append(f"{s} {inf}")
+            else:
+                nuevas_cols.append(inf or s)
+        df_ex = df_ex.iloc[fila_hdr + 1:].copy()
+        df_ex.columns = nuevas_cols
+        df_ex.reset_index(drop=True, inplace=True)
+    else:
+        df_ex.columns = df_ex.iloc[0].astype(str)
+        df_ex = df_ex.iloc[1:].reset_index(drop=True)
+        
+    return df_ex, False
 
 def limpiar_numero(valor):
     if pd.isna(valor): return 0.0
@@ -114,10 +140,19 @@ def limpiar_numero(valor):
     try: return float(val_str)
     except: return 0.0
 
+def limpiar_texto_celda(serie):
+    return (
+        serie.fillna("")
+        .astype(str)
+        .str.replace('\xa0', ' ', regex=False)
+        .str.strip()
+        .replace({'nan': '', 'NaN': '', 'None': '', 'NONE': '', 'null': ''})
+    )
+
 def div_segura(valor, cantidad):
     return np.where(cantidad != 0, valor / cantidad, 0.0)
 
-def colorear_por_item(df_vista, col_item_name='Items'):
+def colorear_por_item(df_vista, col_item_name='Ítem'):
     paleta = [
         '#E8F8F5', '#FEF9E7', '#F4ECF7', '#EBF5FB', '#FDEDEC',
         '#EAFAF1', '#FEF5E7', '#F2F4F4', '#E8DAEF', '#D6EAF8',
@@ -193,7 +228,7 @@ if uploaded_file is not None:
             except Exception as e:
                 st.sidebar.warning(f"Error leyendo Causas: {e}")
                 
-        # CÁLCULOS SUCURSALES (Contrato eléctrico control actualizado a 51390192)
+        # CÁLCULOS SUCURSALES (Contrato eléctrico control: 51390192)
         val_concretos_suc = 0.0
         val_concretos_ctrl = 0.0
         val_electrica_suc = 0.0
@@ -265,8 +300,8 @@ if uploaded_file is not None:
         col_tipo = encontrar_col(['TIPO'])
         col_cod = encontrar_col(['CODIGO']) or encontrar_col(['CÓDIGO'])
         col_um = encontrar_col(['UM']) or encontrar_col(['U.M'])
-        col_norma1 = encontrar_col(['NORMA1']) or encontrar_col(['NORMA 1'])
-        col_norma2 = encontrar_col(['NORMA2']) or encontrar_col(['NORMA 2'])
+        col_norma1 = encontrar_col(['NORMA1']) or encontrar_col(['NORMA 1']) or encontrar_col(['CONSU>PRO'])
+        col_norma2 = encontrar_col(['NORMA2']) or encontrar_col(['NORMA 2']) or encontrar_col(['ASEG>PRO'])
 
         c_pres_v = encontrar_col(['PRESUPUESTO', 'VALOR']) or encontrar_col(['PRESUP', 'VALOR'])
         c_proy_c = encontrar_col(['PROYECTADO', 'CANT']) or encontrar_col(['PROY', 'CANT'])
@@ -352,14 +387,41 @@ if uploaded_file is not None:
             if not df_capitulos.empty: df_capitulos[c] = df_capitulos[c] / 1000.0
             if not df_items.empty: df_items[c] = df_items[c] / 1000.0
 
-        # Base en pesos completos para las 4 nuevas hojas de auditoría detallada
+        # ==========================================
+        # BASE LIMPIA DE INSUMOS REALES (SIN ENCABEZADOS DE CAPÍTULO NI ÍTEM)
+        # ==========================================
         df_aud = df.copy()
+        df_aud['_DESC_LIMPIA'] = limpiar_texto_celda(df_aud[col_desc])
+        df_aud['_TIPO_LIMPIO'] = limpiar_texto_celda(df_aud[col_tipo]) if col_tipo else ""
+        df_aud['_COD_LIMPIO'] = limpiar_texto_celda(df_aud[col_cod]) if col_cod else ""
+        df_aud['_UM_LIMPIA'] = limpiar_texto_celda(df_aud[col_um]) if col_um else ""
+
+        # 1. Propagar el nombre del Ítem padre hacia sus insumos antes de filtrar encabezados
         if col_item:
-            df_aud['_ITEM_BASE'] = df_aud[col_item].astype(str).replace('nan', '').str.strip()
+            item_raw = limpiar_texto_celda(df_aud[col_item]).replace('', np.nan)
+            df_aud['_ITEM_BASE'] = item_raw.ffill().fillna("")
         else:
-            es_fila_item = df_aud[col_desc].astype(str).str.match(r'^\s*\d+\.\d+')
-            df_aud['_ITEM_BASE'] = np.where(es_fila_item, df_aud[col_desc].astype(str).str.strip(), np.nan)
-            df_aud['_ITEM_BASE'] = df_aud['_ITEM_BASE'].ffill().fillna("")
+            es_fila_item = df_aud['_DESC_LIMPIA'].str.match(r'^\s*\d+\.\d+')
+            df_aud['_ITEM_BASE'] = np.where(es_fila_item, df_aud['_DESC_LIMPIA'], np.nan)
+            df_aud['_ITEM_BASE'] = pd.Series(df_aud['_ITEM_BASE'], index=df_aud.index).ffill().fillna("")
+
+        # 2. Filtrar estrictamente filas que sean INSUMOS reales (eliminando filas de capítulo/ítem con Tipo/Código = None)
+        mask_no_cap = ~df_aud['_DESC_LIMPIA'].str.contains(r'^\s*\d{1,2}\s*[-]', regex=True, na=False)
+        mask_no_item_hdr = ~df_aud['_DESC_LIMPIA'].str.match(r'^\s*\d+\.\d+')
+        mask_no_tot = ~df_aud['_DESC_LIMPIA'].str.upper().str.contains(r'TOTAL|COSTOS DIRECTOS|COSTOS INDIRECTOS', regex=True, na=False)
+        mask_desc_ok = df_aud['_DESC_LIMPIA'] != ""
+
+        if col_tipo:
+            mask_tipo_ok = df_aud['_TIPO_LIMPIO'] != ""
+        else:
+            mask_tipo_ok = True
+
+        if col_cod:
+            mask_cod_ok = df_aud['_COD_LIMPIO'] != ""
+        else:
+            mask_cod_ok = True
+
+        df_insumos_aud = df_aud[mask_no_cap & mask_no_item_hdr & mask_no_tot & mask_desc_ok & mask_tipo_ok & mask_cod_ok].copy()
 
         def generar_tablas(df_datos, key_prefix):
             if c_pres_v and c_proy_v:
@@ -386,6 +448,15 @@ if uploaded_file is not None:
                 df_t2.columns = ['Descripción', 'Proyectado', 'Asegurado', 'Diferencia (%)', 'Observaciones']
                 st.data_editor(df_t2, column_config={"Proyectado": st.column_config.NumberColumn(format="$ %,.0f"), "Asegurado": st.column_config.NumberColumn(format="$ %,.0f"), "Diferencia (%)": st.column_config.NumberColumn(format="%.1f %%"), "Observaciones": st.column_config.TextColumn()}, use_container_width=True, hide_index=True, height=altura_dinamica, key=f"{key_prefix}_2")
 
+        # Configuración compacta de columnas para evitar desbordamientos
+        col_cfg_aud = {
+            'Ítem': st.column_config.TextColumn(width="medium"),
+            'Descripción': st.column_config.TextColumn(width="large"),
+            'Tipo': st.column_config.TextColumn(width="small"),
+            'Código': st.column_config.TextColumn(width="small"),
+            'UM': st.column_config.TextColumn(width="small"),
+            'Observaciones': st.column_config.TextColumn(width="medium"),
+        }
 
         # ==========================================
         # INTERFAZ DE PESTAÑAS (8 HOJAS)
@@ -598,13 +669,13 @@ if uploaded_file is not None:
             if not col_norma1:
                 st.warning("No se encontró la columna 'Norma1' en el archivo principal.")
             else:
-                df_c5 = df_aud.copy()
-                mask_n1 = df_c5[col_norma1].astype(str).str.strip().str.upper() == 'X'
+                df_c5 = df_insumos_aud.copy()
+                mask_n1 = df_c5[col_norma1].astype(str).str.upper().str.contains('X', na=False)
                 mask_cant = ~df_c5[c_proy_c].isin([0, 1]) if c_proy_c else True
                 df_c5 = df_c5[mask_n1 & mask_cant].copy()
 
                 if df_c5.empty:
-                    st.info("No se encontraron registros que cumplan con Norma1 = 'x' y Proyectado Cantidad diferente de 0 o 1.")
+                    st.info("No se encontraron insumos que cumplan con Norma1 = 'x' y Proyectado Cantidad diferente de 0 o 1.")
                 else:
                     proy_c = df_c5[c_proy_c] if c_proy_c else 0.0
                     proy_v = df_c5[c_proy_v] if c_proy_v else 0.0
@@ -616,36 +687,36 @@ if uploaded_file is not None:
                     cons_v = df_c5[c_cons_v] if c_cons_v else 0.0
 
                     df_res5 = pd.DataFrame({
-                        'Items': df_c5['_ITEM_BASE'],
-                        'Descripción insumo': df_c5[col_desc],
-                        'Tipo': df_c5[col_tipo] if col_tipo else "",
-                        'Código insumo': df_c5[col_cod] if col_cod else "",
-                        'UM': df_c5[col_um] if col_um else "",
-                        'Proyectado Cant.': proy_c,
-                        'Proyectado Valor': proy_v,
-                        'Vr. Unitario Proy.': div_segura(proy_v, proy_c),
-                        'Contrato Cant.': cont_c,
-                        'Contrato Valor': cont_v,
-                        'Vr. Unitario Cont.': div_segura(cont_v, cont_c),
-                        'Comprado Cant.': comp_c,
-                        'Comprado Valor': comp_v,
-                        'Vr. Unitario Comp.': div_segura(comp_v, comp_c),
-                        'Consumido Cant.': cons_c,
-                        'Consumido Valor': cons_v,
-                        'Vr. Unitario Cons.': div_segura(cons_v, cons_c),
+                        'Ítem': df_c5['_ITEM_BASE'],
+                        'Descripción': df_c5['_DESC_LIMPIA'],
+                        'Tipo': df_c5['_TIPO_LIMPIO'],
+                        'Código': df_c5['_COD_LIMPIO'],
+                        'UM': df_c5['_UM_LIMPIA'],
+                        'Proy. Cant': proy_c,
+                        'Proy. Vr. Unitario': div_segura(proy_v, proy_c),
+                        'Proy. Valor': proy_v,
+                        'Cont. Cant': cont_c,
+                        'Cont. Vr. Unitario': div_segura(cont_v, cont_c),
+                        'Cont. Valor': cont_v,
+                        'Comp. Cant': comp_c,
+                        'Comp. Vr. Unitario': div_segura(comp_v, comp_c),
+                        'Comp. Valor': comp_v,
+                        'Cons. Cant': cons_c,
+                        'Cons. Vr. Unitario': div_segura(cons_v, cons_c),
+                        'Cons. Valor': cons_v,
                         'Vr.Proyectado - Consumido': proy_v - cons_v,
                         'Valor ajuste por precio unitario': cons_v - proy_v,
                         'Observaciones': ""
                     })
 
                     fmt5 = {
-                        'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
-                        'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
-                        'Comprado Cant.': '{:,.2f}', 'Comprado Valor': '$ {:,.0f}', 'Vr. Unitario Comp.': '$ {:,.0f}',
-                        'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+                        'Proy. Cant': '{:,.2f}', 'Proy. Vr. Unitario': '$ {:,.0f}', 'Proy. Valor': '$ {:,.0f}',
+                        'Cont. Cant': '{:,.2f}', 'Cont. Vr. Unitario': '$ {:,.0f}', 'Cont. Valor': '$ {:,.0f}',
+                        'Comp. Cant': '{:,.2f}', 'Comp. Vr. Unitario': '$ {:,.0f}', 'Comp. Valor': '$ {:,.0f}',
+                        'Cons. Cant': '{:,.2f}', 'Cons. Vr. Unitario': '$ {:,.0f}', 'Cons. Valor': '$ {:,.0f}',
                         'Vr.Proyectado - Consumido': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
                     }
-                    st.dataframe(colorear_por_item(df_res5).format(fmt5), use_container_width=True, hide_index=True, height=550)
+                    st.dataframe(colorear_por_item(df_res5).format(fmt5), column_config=col_cfg_aud, use_container_width=True, hide_index=True, height=550)
 
         # ==========================================
         # HOJA 6: ASEGURADO > PROYEC ITEMS
@@ -655,13 +726,13 @@ if uploaded_file is not None:
             if not col_norma2:
                 st.warning("No se encontró la columna 'Norma2' en el archivo principal.")
             else:
-                df_c6 = df_aud.copy()
-                mask_n2 = df_c6[col_norma2].astype(str).str.strip().str.upper() == 'X'
+                df_c6 = df_insumos_aud.copy()
+                mask_n2 = df_c6[col_norma2].astype(str).str.upper().str.contains('X', na=False)
                 mask_cont_gt = (df_c6[c_cont_v] > df_c6[c_proy_v]) if (c_cont_v and c_proy_v) else True
                 df_c6 = df_c6[mask_n2 & mask_cont_gt].copy()
 
                 if df_c6.empty:
-                    st.info("No se encontraron registros que cumplan con Norma2 = 'x' y Contratado Valor > Proyectado Valor.")
+                    st.info("No se encontraron insumos que cumplan con Norma2 = 'x' y Contratado Valor > Proyectado Valor.")
                 else:
                     proy_c = df_c6[c_proy_c] if c_proy_c else 0.0
                     proy_v = df_c6[c_proy_v] if c_proy_v else 0.0
@@ -671,41 +742,41 @@ if uploaded_file is not None:
                     cons_v = df_c6[c_cons_v] if c_cons_v else 0.0
 
                     df_res6 = pd.DataFrame({
-                        'Items': df_c6['_ITEM_BASE'],
-                        'Descripción insumo': df_c6[col_desc],
-                        'Tipo': df_c6[col_tipo] if col_tipo else "",
-                        'Código insumo': df_c6[col_cod] if col_cod else "",
-                        'UM': df_c6[col_um] if col_um else "",
-                        'Proyectado Cant.': proy_c,
-                        'Proyectado Valor': proy_v,
-                        'Vr. Unitario Proy.': div_segura(proy_v, proy_c),
-                        'Contrato Cant.': cont_c,
-                        'Contrato Valor': cont_v,
-                        'Vr. Unitario Cont.': div_segura(cont_v, cont_c),
-                        'Consumido Cant.': cons_c,
-                        'Consumido Valor': cons_v,
-                        'Vr. Unitario Cons.': div_segura(cons_v, cons_c),
+                        'Ítem': df_c6['_ITEM_BASE'],
+                        'Descripción': df_c6['_DESC_LIMPIA'],
+                        'Tipo': df_c6['_TIPO_LIMPIO'],
+                        'Código': df_c6['_COD_LIMPIO'],
+                        'UM': df_c6['_UM_LIMPIA'],
+                        'Proy. Cant': proy_c,
+                        'Proy. Vr. Unitario': div_segura(proy_v, proy_c),
+                        'Proy. Valor': proy_v,
+                        'Cont. Cant': cont_c,
+                        'Cont. Vr. Unitario': div_segura(cont_v, cont_c),
+                        'Cont. Valor': cont_v,
+                        'Cons. Cant': cons_c,
+                        'Cons. Vr. Unitario': div_segura(cons_v, cons_c),
+                        'Cons. Valor': cons_v,
                         'Vr.Proyectado - Contratado': proy_v - cont_v,
                         'Valor ajuste por precio unitario': cont_v - proy_v,
                         'Observaciones': ""
                     })
 
                     fmt6 = {
-                        'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
-                        'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
-                        'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+                        'Proy. Cant': '{:,.2f}', 'Proy. Vr. Unitario': '$ {:,.0f}', 'Proy. Valor': '$ {:,.0f}',
+                        'Cont. Cant': '{:,.2f}', 'Cont. Vr. Unitario': '$ {:,.0f}', 'Cont. Valor': '$ {:,.0f}',
+                        'Cons. Cant': '{:,.2f}', 'Cons. Vr. Unitario': '$ {:,.0f}', 'Cons. Valor': '$ {:,.0f}',
                         'Vr.Proyectado - Contratado': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
                     }
-                    st.dataframe(colorear_por_item(df_res6).format(fmt6), use_container_width=True, hide_index=True, height=550)
+                    st.dataframe(colorear_por_item(df_res6).format(fmt6), column_config=col_cfg_aud, use_container_width=True, hide_index=True, height=550)
 
         # ==========================================
         # BASE COMÚN PARA HOJA 7 Y HOJA 8 (VR.U CONTRATADO < y >)
         # ==========================================
         def construir_tabla_vru(es_mayor=False):
-            df_vru = df_aud.copy()
+            df_vru = df_insumos_aud.copy()
             if col_um:
                 um_excluir = ['GLO', 'MES', 'U-DIA', 'U-MES']
-                df_vru = df_vru[~df_vru[col_um].astype(str).str.strip().str.upper().isin(um_excluir)]
+                df_vru = df_vru[~df_vru['_UM_LIMPIA'].str.upper().isin(um_excluir)]
             
             prefijos_excluir = ('17.', '18.', '19.', '30.', '39.')
             df_vru = df_vru[~df_vru['_ITEM_BASE'].astype(str).str.strip().str.startswith(prefijos_excluir)]
@@ -725,20 +796,20 @@ if uploaded_file is not None:
             val_ajuste_pu = cant_proy_x_vru_cont - proy_v
 
             df_res = pd.DataFrame({
-                'Items': df_vru['_ITEM_BASE'],
-                'Descripción insumo': df_vru[col_desc],
-                'Tipo': df_vru[col_tipo] if col_tipo else "",
-                'Código insumo': df_vru[col_cod] if col_cod else "",
-                'UM': df_vru[col_um] if col_um else "",
-                'Proyectado Cant.': proy_c,
-                'Proyectado Valor': proy_v,
-                'Vr. Unitario Proy.': vru_proy,
-                'Contrato Cant.': cont_c,
-                'Contrato Valor': cont_v,
-                'Vr. Unitario Cont.': vru_cont,
-                'Consumido Cant.': cons_c,
-                'Consumido Valor': cons_v,
-                'Vr. Unitario Cons.': vru_cons,
+                'Ítem': df_vru['_ITEM_BASE'],
+                'Descripción': df_vru['_DESC_LIMPIA'],
+                'Tipo': df_vru['_TIPO_LIMPIO'],
+                'Código': df_vru['_COD_LIMPIO'],
+                'UM': df_vru['_UM_LIMPIA'],
+                'Proy. Cant': proy_c,
+                'Proy. Vr. Unitario': vru_proy,
+                'Proy. Valor': proy_v,
+                'Cont. Cant': cont_c,
+                'Cont. Vr. Unitario': vru_cont,
+                'Cont. Valor': cont_v,
+                'Cons. Cant': cons_c,
+                'Cons. Vr. Unitario': vru_cons,
+                'Cons. Valor': cons_v,
                 'Diferencia VR.PROY - VR.CONTRATADO': vru_proy - vru_cont,
                 'Diferencia VR.PROY - VR.CONSUMIDO': vru_proy - vru_cons,
                 'Cant proyección x Vr.unitario contratado': cant_proy_x_vru_cont,
@@ -746,117 +817,115 @@ if uploaded_file is not None:
                 'Observaciones': ""
             })
 
-            df_res = df_res[(df_res['Proyectado Valor'] != 0) & (df_res['Contrato Valor'] != 0)]
+            df_res = df_res[(df_res['Proy. Valor'] != 0) & (df_res['Cont. Valor'] != 0)]
 
             if es_mayor:
                 df_res = df_res[df_res['Valor ajuste por precio unitario'] >= 1000000]
             else:
-                df_res = df_res[df_res['Valor ajuste por precio unitario'] <= 1000000]
+                df_res = df_res[df_res['Valor ajuste por precio unitario'] <= -1000000]
 
             return df_res
 
         fmt_vru = {
-            'Proyectado Cant.': '{:,.2f}', 'Proyectado Valor': '$ {:,.0f}', 'Vr. Unitario Proy.': '$ {:,.0f}',
-            'Contrato Cant.': '{:,.2f}', 'Contrato Valor': '$ {:,.0f}', 'Vr. Unitario Cont.': '$ {:,.0f}',
-            'Consumido Cant.': '{:,.2f}', 'Consumido Valor': '$ {:,.0f}', 'Vr. Unitario Cons.': '$ {:,.0f}',
+            'Proy. Cant': '{:,.2f}', 'Proy. Vr. Unitario': '$ {:,.0f}', 'Proy. Valor': '$ {:,.0f}',
+            'Cont. Cant': '{:,.2f}', 'Cont. Vr. Unitario': '$ {:,.0f}', 'Cont. Valor': '$ {:,.0f}',
+            'Cons. Cant': '{:,.2f}', 'Cons. Vr. Unitario': '$ {:,.0f}', 'Cons. Valor': '$ {:,.0f}',
             'Diferencia VR.PROY - VR.CONTRATADO': '$ {:,.0f}', 'Diferencia VR.PROY - VR.CONSUMIDO': '$ {:,.0f}',
             'Cant proyección x Vr.unitario contratado': '$ {:,.0f}', 'Valor ajuste por precio unitario': '$ {:,.0f}'
         }
 
         with tab_vru_menor:
-            st.markdown('<div class="subtitulo">🔽 VR.U CONTRATADO < (Ajuste <= $1.000.000)</div>', unsafe_allow_html=True)
+            st.markdown('<div class="subtitulo">🔽 VR.U CONTRATADO < (Ajuste <= -$1.000.000)</div>', unsafe_allow_html=True)
             df_res7 = construir_tabla_vru(es_mayor=False)
             if df_res7.empty:
-                st.info("No se encontraron registros que cumplan los filtros para VR.U CONTRATADO <.")
+                st.info("No se encontraron insumos que cumplan los filtros para VR.U CONTRATADO <.")
             else:
-                st.dataframe(colorear_por_item(df_res7).format(fmt_vru), use_container_width=True, hide_index=True, height=550)
+                st.dataframe(colorear_por_item(df_res7).format(fmt_vru), column_config=col_cfg_aud, use_container_width=True, hide_index=True, height=550)
 
         with tab_vru_mayor:
             st.markdown('<div class="subtitulo">🔼 VR.U CONTRATADO > (Ajuste >= $1.000.000)</div>', unsafe_allow_html=True)
             df_res8 = construir_tabla_vru(es_mayor=True)
             if df_res8.empty:
-                st.info("No se encontraron registros que cumplan los filtros para VR.U CONTRATADO >.")
+                st.info("No se encontraron insumos que cumplan los filtros para VR.U CONTRATADO >.")
             else:
-                st.dataframe(colorear_por_item(df_res8).format(fmt_vru), use_container_width=True, hide_index=True, height=550)
+                st.dataframe(colorear_por_item(df_res8).format(fmt_vru), column_config=col_cfg_aud, use_container_width=True, hide_index=True, height=550)
 
         # ==========================================
-        # LLENADO DEL BANNER (Con datos actualizados en tiempo real)
+        # LLENADO DEL BANNER (Con overflow-x: auto para evitar desbordes)
         # ==========================================
         with banner_container:
-            html_banner = f"""
-            <div style="display: flex; width: 100%; gap: 15px; font-family: sans-serif; margin-bottom: 25px;">
-            <div style="display: flex; flex: 2.8; background-color: #9DBB61; padding: 15px; border-radius: 8px; box-shadow: 2px 2px 5px rgba(0,0,0,0.1);">
-            <div style="flex: 1; text-align: center; border-right: 1px solid rgba(255,255,255,0.4); padding-right: 5px; display: flex; flex-direction: column; justify-content: center;">
-            <div style="color: black; font-weight: 800; font-size: 1rem; line-height: 1.2;">Vr. PPTO<br>+Adicionales</div>
-            <div style="color: white; font-weight: bold; font-size: 1.4rem; margin-top: 5px;">$ {(tot_pres/1000):,.0f}</div>
-            </div>
-            <div style="flex: 1; text-align: center; padding-left: 5px; display: flex; flex-direction: column; justify-content: center;">
-            <div style="color: black; font-weight: 800; font-size: 1rem; line-height: 1.2;"><br>Vr. Proyección</div>
-            <div style="color: white; font-weight: bold; font-size: 1.4rem; margin-top: 5px;">$ {(tot_proy/1000):,.0f}</div>
-            </div>
-            <div style="flex: 0.4; display: flex; align-items: center; justify-content: center; border-left: 4px solid white; margin-left: 15px; padding-left: 10px;">
-            <span style="color: black; font-weight: 900; font-size: 1.3rem;">{idx_proy:,.0f}%</span>
-            </div>
-            </div>
-            <div style="display: flex; flex-direction: column; flex: 4.2; gap: 8px;">
-            <div style="display: flex; gap: 8px; flex: 1;">
-            <div style="flex: 1; background-color: #E2EFD9; padding: 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
-            <div>
-            <div style="color: black; font-weight: 800; font-size: 0.95rem;">Vr. Consumido</div>
-            <div style="font-size: 1.1rem; color: #333; font-weight: bold; margin-top: 3px;">$ {(tot_cons/1000):,.0f}</div>
-            </div>
-            <div style="font-size: 1.2rem; color: #555; font-weight: bold;">{pct_cons:.0f}%</div>
-            </div>
-            <div style="flex: 1; background-color: #E2EFD9; padding: 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
-            <div>
-            <div style="color: black; font-weight: 800; font-size: 0.95rem;">Vr. Asegurado</div>
-            <div style="font-size: 1.1rem; color: #333; font-weight: bold; margin-top: 3px;">$ {(tot_aseg/1000):,.0f}</div>
-            </div>
-            <div style="font-size: 1.2rem; color: #555; font-weight: bold;">{pct_aseg:.0f}%</div>
-            </div>
-            </div>
-            <div style="display: flex; gap: 8px; flex: 1;">
-            <div style="flex: 1.2; background-color: #E2EFD9; padding: 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
-            <div>
-            <div style="color: black; font-weight: 800; font-size: 0.95rem;">Vr. Por consumir</div>
-            <div style="font-size: 1.1rem; color: #333; font-weight: bold; margin-top: 3px;">$ {(por_consumir/1000):,.0f}</div>
-            </div>
-            <div style="font-size: 1.2rem; color: #555; font-weight: bold;">{pct_por_consumir:.0f}%</div>
-            </div>
-            <div style="flex: 0.9; background-color: #E2EFD9; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
-            <div style="color: black; font-weight: 800; font-size: 0.9rem; text-align: center;">Imprevistos</div>
-            <div style="color: #333; font-weight: bold; text-align: center; margin-top: 3px;">$ {(val_imprevistos/1000):,.0f}</div>
-            </div>
-            <div style="flex: 0.9; background-color: #E2EFD9; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
-            <div style="color: black; font-weight: 800; font-size: 0.9rem; text-align: center;">Reajustes</div>
-            <div style="color: #333; font-weight: bold; text-align: center; margin-top: 3px;">$ {(val_reajustes/1000):,.0f}</div>
-            </div>
-            </div>
-            </div>
-            <div style="display: flex; flex-direction: column; flex: 3; gap: 8px;">
-            <div style="display: flex; gap: 8px; flex: 1;">
-            <div style="flex: 1; background-color: #257A72; color: white; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-            <div style="font-weight: 800; color: black; font-size: 0.85rem;">% avance real</div>
-            <div style="font-size: 1.2rem; font-weight: bold; margin-top: 3px;">{st.session_state.get('val_av_real', '0.0')}%</div>
-            </div>
-            <div style="flex: 1; background-color: #257A72; color: white; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-            <div style="font-weight: 800; color: black; font-size: 0.85rem;">Días de atraso</div>
-            <div style="font-size: 1.2rem; font-weight: bold; margin-top: 3px;">{st.session_state.get('val_dias_atr', '0')}</div>
-            </div>
-            </div>
-            <div style="display: flex; gap: 8px; flex: 1;">
-            <div style="flex: 1; background-color: #257A72; color: white; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-            <div style="font-weight: 800; color: black; font-size: 0.85rem;">% avance programado</div>
-            <div style="font-size: 1.2rem; font-weight: bold; margin-top: 3px;">{st.session_state.get('val_av_prog', '0.0')}%</div>
-            </div>
-            <div style="flex: 1; background-color: #257A72; color: white; padding: 10px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
-            <div style="font-weight: 800; color: black; font-size: 0.85rem;">Meses faltantes</div>
-            <div style="font-size: 1.2rem; font-weight: bold; margin-top: 3px;">{st.session_state.get('meses_falt', 0.0):.1f}</div>
-            </div>
-            </div>
-            </div>
-            </div>
-            """
+            html_banner = f"""<div style="display: flex; flex-wrap: wrap; width: 100%; gap: 12px; font-family: sans-serif; margin-bottom: 20px; overflow-x: auto;">
+<div style="display: flex; flex: 2.8; min-width: 280px; background-color: #9DBB61; padding: 12px; border-radius: 8px; box-shadow: 2px 2px 5px rgba(0,0,0,0.1);">
+<div style="flex: 1; text-align: center; border-right: 1px solid rgba(255,255,255,0.4); padding-right: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="color: black; font-weight: 800; font-size: 0.9rem; line-height: 1.2;">Vr. PPTO<br>+Adicionales</div>
+<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px;">$ {(tot_pres/1000):,.0f}</div>
+</div>
+<div style="flex: 1; text-align: center; padding-left: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="color: black; font-weight: 800; font-size: 0.9rem; line-height: 1.2;"><br>Vr. Proyección</div>
+<div style="color: white; font-weight: bold; font-size: 1.25rem; margin-top: 4px;">$ {(tot_proy/1000):,.0f}</div>
+</div>
+<div style="flex: 0.4; display: flex; align-items: center; justify-content: center; border-left: 4px solid white; margin-left: 10px; padding-left: 8px;">
+<span style="color: black; font-weight: 900; font-size: 1.15rem;">{idx_proy:,.0f}%</span>
+</div>
+</div>
+<div style="display: flex; flex-direction: column; flex: 4.2; min-width: 340px; gap: 8px;">
+<div style="display: flex; gap: 8px; flex: 1;">
+<div style="flex: 1; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
+<div>
+<div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Consumido</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(tot_cons/1000):,.0f}</div>
+</div>
+<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_cons:.0f}%</div>
+</div>
+<div style="flex: 1; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
+<div>
+<div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Asegurado</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(tot_aseg/1000):,.0f}</div>
+</div>
+<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_aseg:.0f}%</div>
+</div>
+</div>
+<div style="display: flex; gap: 8px; flex: 1;">
+<div style="flex: 1.2; background-color: #E2EFD9; padding: 8px 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center;">
+<div>
+<div style="color: black; font-weight: 800; font-size: 0.85rem;">Vr. Por consumir</div>
+<div style="font-size: 1rem; color: #333; font-weight: bold; margin-top: 2px;">$ {(por_consumir/1000):,.0f}</div>
+</div>
+<div style="font-size: 1.1rem; color: #555; font-weight: bold;">{pct_por_consumir:.0f}%</div>
+</div>
+<div style="flex: 0.9; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="color: black; font-weight: 800; font-size: 0.8rem; text-align: center;">Imprevistos</div>
+<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px;">$ {(val_imprevistos/1000):,.0f}</div>
+</div>
+<div style="flex: 0.9; background-color: #E2EFD9; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center;">
+<div style="color: black; font-weight: 800; font-size: 0.8rem; text-align: center;">Reajustes</div>
+<div style="color: #333; font-weight: bold; font-size: 0.95rem; text-align: center; margin-top: 2px;">$ {(val_reajustes/1000):,.0f}</div>
+</div>
+</div>
+</div>
+<div style="display: flex; flex-direction: column; flex: 3; min-width: 240px; gap: 8px;">
+<div style="display: flex; gap: 8px; flex: 1;">
+<div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
+<div style="font-weight: 800; color: black; font-size: 0.8rem;">% avance real</div>
+<div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_av_real', '0.0')}%</div>
+</div>
+<div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
+<div style="font-weight: 800; color: black; font-size: 0.8rem;">Días de atraso</div>
+<div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_dias_atr', '0')}</div>
+</div>
+</div>
+<div style="display: flex; gap: 8px; flex: 1;">
+<div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
+<div style="font-weight: 800; color: black; font-size: 0.8rem;">% avance programado</div>
+<div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('val_av_prog', '0.0')}%</div>
+</div>
+<div style="flex: 1; background-color: #257A72; color: white; padding: 8px; border-radius: 5px; display: flex; flex-direction: column; justify-content: center; text-align: center;">
+<div style="font-weight: 800; color: black; font-size: 0.8rem;">Meses faltantes</div>
+<div style="font-size: 1.1rem; font-weight: bold; margin-top: 2px;">{st.session_state.get('meses_falt', 0.0):.1f}</div>
+</div>
+</div>
+</div>
+</div>"""
             st.markdown(html_banner, unsafe_allow_html=True)
 
         # ==========================================
@@ -965,7 +1034,7 @@ if uploaded_file is not None:
                     df_desfases = df_diff[df_diff['Diferencia'] > 0].sort_values(by='Diferencia', ascending=False).head(3)
                     
                     html_ah = "<div style='font-family: sans-serif;'>"
-                    html_ah += "<div style='color: #002856; font-size: 1.1rem; font-weight: 800; margin-bottom: 10px;'>Capítulos con ahorros y desfases respecto al PPTO:</div>"
+                    html_ah += "<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 10px;'>Capítulos con ahorros y desfases respecto al PPTO:</div>"
                     
                     max_ah = abs(df_ahorros['Diferencia'].min()) if not df_ahorros.empty else 1
                     if max_ah == 0: max_ah = 1
@@ -973,27 +1042,27 @@ if uploaded_file is not None:
                     max_des = df_desfases['Diferencia'].max() if not df_desfases.empty else 1
                     if max_des == 0: max_des = 1
                     
-                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.95rem; margin-top: 5px; margin-bottom: 8px;'>Ahorros</div>"
+                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.9rem; margin-top: 5px; margin-bottom: 8px;'>Ahorros</div>"
                     for _, row in df_ahorros.iterrows():
                         val = row['Diferencia']
                         width = (abs(val) / max_ah) * 100
                         html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
-<div style="flex: 4; text-align: right; padding-right: 10px; font-size: 0.85rem; color: #002856; text-transform: uppercase;">{str(row[col_desc]).strip()}</div>
-<div style="flex: 1.5; text-align: right; padding-right: 10px; font-size: 0.85rem; font-weight: bold; color: #002856;">-${abs(val):,.0f}</div>
-<div style="flex: 3.5;">
-<div style="background-color: #087E78; height: 16px; width: {width}%;"></div>
+<div style="flex: 4; text-align: right; padding-right: 8px; font-size: 0.8rem; color: #002856; text-transform: uppercase; word-break: break-word;">{str(row[col_desc]).strip()}</div>
+<div style="flex: 1.8; text-align: right; padding-right: 8px; font-size: 0.8rem; font-weight: bold; color: #002856; white-space: nowrap;">-${abs(val):,.0f}</div>
+<div style="flex: 3.2;">
+<div style="background-color: #087E78; height: 15px; width: {width}%;"></div>
 </div>
 </div>'''
                     
-                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.95rem; margin-top: 15px; margin-bottom: 8px;'>Desfases</div>"
+                    html_ah += "<div style='text-align: center; color: #002856; font-weight: 900; font-size: 0.9rem; margin-top: 12px; margin-bottom: 8px;'>Desfases</div>"
                     for _, row in df_desfases.iterrows():
                         val = row['Diferencia']
                         width = (val / max_des) * 100
                         html_ah += f'''<div style="display: flex; align-items: center; margin-bottom: 4px;">
-<div style="flex: 4; text-align: right; padding-right: 10px; font-size: 0.85rem; color: #002856; text-transform: uppercase;">{str(row[col_desc]).strip()}</div>
-<div style="flex: 1.5; text-align: right; padding-right: 10px; font-size: 0.85rem; font-weight: bold; color: #002856;">${val:,.0f}</div>
-<div style="flex: 3.5;">
-<div style="background-color: #8CC63F; height: 16px; width: {width}%;"></div>
+<div style="flex: 4; text-align: right; padding-right: 8px; font-size: 0.8rem; color: #002856; text-transform: uppercase; word-break: break-word;">{str(row[col_desc]).strip()}</div>
+<div style="flex: 1.8; text-align: right; padding-right: 8px; font-size: 0.8rem; font-weight: bold; color: #002856; white-space: nowrap;">${val:,.0f}</div>
+<div style="flex: 3.2;">
+<div style="background-color: #8CC63F; height: 15px; width: {width}%;"></div>
 </div>
 </div>'''
                     html_ah += "</div>"
@@ -1008,7 +1077,7 @@ if uploaded_file is not None:
                     df_top4_cons = df_por_cons.sort_values(by='Por_Consumir', ascending=False).head(4)
                     
                     html_pc = "<div style='font-family: sans-serif;'>"
-                    html_pc += "<div style='color: #002856; font-size: 1.1rem; font-weight: 800; margin-bottom: 15px;'>Capítulos por consumir - mayor valor:</div>"
+                    html_pc += "<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 12px;'>Capítulos por consumir - mayor valor:</div>"
                     
                     max_pc = df_top4_cons['Por_Consumir'].max() if not df_top4_cons.empty else 1
                     if max_pc <= 0: max_pc = 1
@@ -1018,12 +1087,12 @@ if uploaded_file is not None:
                         width = (val / max_pc) * 100 if val > 0 else 0
                         desc_limpio = str(row[col_desc]).strip().upper()
                         
-                        html_pc += f'''<div style="margin-bottom: 12px;">
-<div style="text-align: center; font-size: 0.9rem; font-weight: bold; color: #002856; margin-bottom: 2px;">{desc_limpio}</div>
+                        html_pc += f'''<div style="margin-bottom: 10px;">
+<div style="text-align: center; font-size: 0.82rem; font-weight: bold; color: #002856; margin-bottom: 2px; word-break: break-word;">{desc_limpio}</div>
 <div style="display: flex; align-items: center;">
-<div style="flex: 1; text-align: right; padding-right: 10px; font-size: 0.95rem; font-weight: 600; color: #002856;">${val:,.0f}</div>
-<div style="flex: 2;">
-<div style="background-color: #DDE5B6; height: 18px; width: {width}%;"></div>
+<div style="flex: 1.2; text-align: right; padding-right: 8px; font-size: 0.85rem; font-weight: 600; color: #002856; white-space: nowrap;">${val:,.0f}</div>
+<div style="flex: 1.8;">
+<div style="background-color: #DDE5B6; height: 16px; width: {width}%;"></div>
 </div>
 </div>
 </div>'''
@@ -1040,28 +1109,28 @@ if uploaded_file is not None:
                 color_elec = "#8CC63F" if round(abs(dif_electrica/1000)) == 0 else "#E74C3C"
 
                 html_suc = f"""<div style='font-family: sans-serif;'>
-<div style='color: #002856; font-size: 1.1rem; font-weight: 800; margin-bottom: 15px;'>Costeo entre sucursales:</div>
+<div style='color: #002856; font-size: 1.05rem; font-weight: 800; margin-bottom: 12px;'>Costeo entre sucursales:</div>
 <div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding-top: 5px; padding-bottom: 5px;'>
-<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.95rem; margin-bottom: 5px;'>UIV Concretos</div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.85rem; color: #333;'>
+<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.9rem; margin-bottom: 5px;'>UIV Concretos</div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
 <span>UIV Concretos</span><span>{fmt_miles(val_concretos_suc)}</span>
 </div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.85rem; color: #333;'>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
 <span>Control</span><span>{fmt_miles(val_concretos_ctrl)}</span>
 </div>
-<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.9rem; font-weight: bold; color: {color_conc}; border-top: 1px dashed #ccc; margin-top: 2px;'>
+<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.85rem; font-weight: bold; color: {color_conc}; border-top: 1px dashed #ccc; margin-top: 2px;'>
 <span>Diferencia</span><span>{fmt_miles(dif_concretos)}</span>
 </div>
 </div>
-<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding-top: 5px; padding-bottom: 5px; margin-top: 15px;'>
-<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.95rem; margin-bottom: 5px;'>UIV Eléctrica</div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.85rem; color: #333;'>
+<div style='background-color: #F8F9F9; border-top: 2px solid #DDE5B6; padding-top: 5px; padding-bottom: 5px; margin-top: 12px;'>
+<div style='text-align: center; color: #002856; font-weight: bold; font-size: 0.9rem; margin-bottom: 5px;'>UIV Eléctrica</div>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
 <span>UIV Eléctrica</span><span>{fmt_miles(val_electrica_suc)}</span>
 </div>
-<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.85rem; color: #333;'>
+<div style='display: flex; justify-content: space-between; padding: 2px 10px; font-size: 0.82rem; color: #333;'>
 <span>Control</span><span>{fmt_miles(val_electrica_ctrl)}</span>
 </div>
-<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.9rem; font-weight: bold; color: {color_elec}; border-top: 1px dashed #ccc; margin-top: 2px;'>
+<div style='display: flex; justify-content: space-between; padding: 4px 10px; font-size: 0.85rem; font-weight: bold; color: {color_elec}; border-top: 1px dashed #ccc; margin-top: 2px;'>
 <span>Diferencia</span><span>{fmt_miles(dif_electrica)}</span>
 </div>
 </div>
