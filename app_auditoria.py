@@ -1,8 +1,9 @@
+import io
+import re
+from datetime import datetime, date
 import streamlit as st
 import pandas as pd
 import numpy as np
-import re
-from datetime import datetime, date
 import altair as alt
 from streamlit_drawable_canvas import st_canvas
 import streamlit.components.v1 as components
@@ -78,6 +79,30 @@ uploaded_causas = st.sidebar.file_uploader("2. Archivo CAUSAS (Opcional)", type=
 st.sidebar.markdown("---")
 uploaded_sucursales = st.sidebar.file_uploader("3. Costeo Sucursales (Múltiple)", type=['xls', 'xlsx'], accept_multiple_files=True, help="Sube los informes de relación de pagos (Ej: 5139, 5374, 5366) para cruzar saldos automáticamente.")
 
+def leer_archivo_excel_o_html(file_obj):
+    file_obj.seek(0)
+    content = file_obj.getvalue()
+    
+    # 1. Intentar como HTML (formato estándar exportado por ADPRO)
+    for enc in ['utf-8', 'latin-1']:
+        try:
+            texto = content.decode(enc, errors='ignore')
+            if '<table' in texto.lower():
+                dfs = pd.read_html(io.StringIO(texto))
+                if dfs:
+                    return dfs[0], True
+        except Exception:
+            pass
+            
+    # 2. Intentar como Excel real (.xlsx o .xls)
+    if file_obj.name.lower().endswith('.xlsx'):
+        return pd.read_excel(io.BytesIO(content), engine='openpyxl'), False
+    else:
+        try:
+            return pd.read_excel(io.BytesIO(content), engine='xlrd'), False
+        except Exception:
+            return pd.read_excel(io.BytesIO(content), engine='openpyxl'), False
+
 def limpiar_numero(valor):
     if pd.isna(valor): return 0.0
     if isinstance(valor, (int, float)): return float(valor)
@@ -108,14 +133,7 @@ def colorear_por_item(df_vista, col_item_name='Items'):
     return df_vista.style.map(estilo_celda, subset=[col_item_name])
 
 def extraer_ajuste_causas(file_causas):
-    file_causas.seek(0)
-    try:
-        content = file_causas.getvalue()
-        dfs = pd.read_html(content)
-        df_c = dfs[0]
-    except:
-        file_causas.seek(0)
-        df_c = pd.read_excel(file_causas, engine='openpyxl' if file_causas.name.endswith('xlsx') else None)
+    df_c, _ = leer_archivo_excel_o_html(file_causas)
         
     clean_cols_c = []
     for col in df_c.columns:
@@ -187,13 +205,8 @@ if uploaded_file is not None:
                     f.seek(0)
                     content = f.getvalue()
                     texto_busqueda = content.decode('utf-8', errors='ignore').upper()
-                    
-                    try:
-                        dfs = pd.read_html(content)
-                        df_suc = dfs[0]
-                    except:
-                        f.seek(0)
-                        df_suc = pd.read_excel(f, engine='openpyxl' if f.name.endswith('xlsx') else None)
+                    df_suc, es_html = leer_archivo_excel_o_html(f)
+                    if not es_html:
                         texto_busqueda = " ".join(df_suc.head(20).astype(str).values.flatten()).upper()
                     
                     totales_row = df_suc[df_suc.iloc[:, 0].astype(str).str.contains('Totales', case=False, na=False)]
@@ -212,11 +225,8 @@ if uploaded_file is not None:
         dif_electrica = val_electrica_ctrl + val_electrica_suc
 
         # CÁLCULOS ARCHIVO PRINCIPAL
-        uploaded_file.seek(0)
-        try:
-            content_main = uploaded_file.getvalue()
-            dfs = pd.read_html(content_main)
-            df = dfs[0]
+        df, es_html_main = leer_archivo_excel_o_html(uploaded_file)
+        if es_html_main:
             clean_cols = []
             for col in df.columns:
                 if isinstance(col, tuple):
@@ -229,9 +239,6 @@ if uploaded_file is not None:
                 else:
                     clean_cols.append(str(col))
             df.columns = clean_cols
-        except:
-            uploaded_file.seek(0)
-            df = pd.read_excel(uploaded_file, engine='openpyxl' if uploaded_file.name.endswith('xlsx') else None)
 
         nombre_proyecto = "PROYECTO EN AUDITORÍA"
         for c in df.columns:
@@ -350,7 +357,6 @@ if uploaded_file is not None:
         if col_item:
             df_aud['_ITEM_BASE'] = df_aud[col_item].astype(str).replace('nan', '').str.strip()
         else:
-            # Si no existe columna Item explícita, detecta ítems tipo "1.010101-..." y los propaga hacia sus insumos
             es_fila_item = df_aud[col_desc].astype(str).str.match(r'^\s*\d+\.\d+')
             df_aud['_ITEM_BASE'] = np.where(es_fila_item, df_aud[col_desc].astype(str).str.strip(), np.nan)
             df_aud['_ITEM_BASE'] = df_aud['_ITEM_BASE'].ffill().fillna("")
@@ -457,7 +463,7 @@ if uploaded_file is not None:
                     if uploaded_hist.name.endswith('csv'):
                         df_up = pd.read_csv(uploaded_hist)
                     else:
-                        df_up = pd.read_excel(uploaded_hist)
+                        df_up, _ = leer_archivo_excel_o_html(uploaded_hist)
                     
                     cols_needed = ["Auditoría", "Valor PPTO +Adicionales", "Valor proyección"]
                     if all(c in df_up.columns for c in cols_needed):
@@ -697,16 +703,13 @@ if uploaded_file is not None:
         # ==========================================
         def construir_tabla_vru(es_mayor=False):
             df_vru = df_aud.copy()
-            # Quitar UM: glo, mes, u-dia, u-mes
             if col_um:
                 um_excluir = ['GLO', 'MES', 'U-DIA', 'U-MES']
                 df_vru = df_vru[~df_vru[col_um].astype(str).str.strip().str.upper().isin(um_excluir)]
             
-            # Quitar items que empiecen con 17., 18., 19., 30., 39.
             prefijos_excluir = ('17.', '18.', '19.', '30.', '39.')
             df_vru = df_vru[~df_vru['_ITEM_BASE'].astype(str).str.strip().str.startswith(prefijos_excluir)]
 
-            # Filtrar solo insumos válidos (que tengan proyección y contratación)
             proy_c = df_vru[c_proy_c] if c_proy_c else pd.Series(0.0, index=df_vru.index)
             proy_v = df_vru[c_proy_v] if c_proy_v else pd.Series(0.0, index=df_vru.index)
             cont_c = df_vru[c_cont_c] if c_cont_c else pd.Series(0.0, index=df_vru.index)
@@ -743,7 +746,6 @@ if uploaded_file is not None:
                 'Observaciones': ""
             })
 
-            # Filtrar filas con contrato activo para evitar ruido de filas vacías
             df_res = df_res[(df_res['Proyectado Valor'] != 0) & (df_res['Contrato Valor'] != 0)]
 
             if es_mayor:
@@ -1114,7 +1116,6 @@ if uploaded_file is not None:
             )
 
     except Exception as e:
-        import traceback
         st.error(f"Error procesando el archivo: {e}")
 else:
     st.markdown("""
